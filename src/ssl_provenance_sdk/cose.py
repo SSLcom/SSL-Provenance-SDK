@@ -11,14 +11,22 @@ structure here:
 * unprotected header: ``sigTst2`` = ``{"tstTokens": [{"val": TimeStampToken}]}``
   timestamping ``Sig_structure("CounterSignature", protected, h'', bstr(sig))``
 * payload detached (``nil``), CBOR tag 18
+
+The timestamp tokens come from the Provenance API's ``signatures/signHash``
+route, which timestamps exactly that countersignature structure. The C2PA claim
+signature is built by c2pa, which can only fetch a timestamp from a TSA itself;
+the SDK signs the claim without one and :func:`add_sigtst2` then writes the
+token into the zero padding c2pa reserves in the claim's COSE_Sign1.
 """
 
 from __future__ import annotations
 
-from typing import Callable, Optional, Sequence
+import hashlib
+import io
+from typing import Callable, List, Mapping, Optional, Sequence, Tuple
 
 import cbor2
-from asn1crypto import algos, x509
+from asn1crypto import algos, cms, tsp, x509
 
 COSE_SIGN1_TAG = 18
 _HEADER_ALG = 1
@@ -60,6 +68,139 @@ def protected_header(alg: str, cert_chain: Sequence[bytes]) -> bytes:
 def sig_structure(context: str, protected: bytes, payload: bytes) -> bytes:
     """``Sig_structure`` (RFC 9052 §4.4) with empty external AAD."""
     return cbor2.dumps([context, protected, b"", payload])
+
+
+def signature1_protected_header(to_be_signed: bytes) -> Optional[bytes]:
+    """The serialized protected header inside a COSE_Sign1 ``Sig_structure``
+    (``["Signature1", protected, external_aad, payload]``), or ``None`` when
+    ``to_be_signed`` is not one."""
+    try:
+        value = cbor2.loads(to_be_signed)
+    except (cbor2.CBORDecodeError, ValueError, TypeError):
+        return None
+    if (
+        isinstance(value, list)
+        and len(value) == 4
+        and value[0] == "Signature1"
+        and all(isinstance(v, bytes) for v in value[1:])
+    ):
+        return value[1]
+    return None
+
+
+def countersign_data(protected: bytes, signature: bytes) -> bytes:
+    """What a ``sigTst2`` timestamp covers: ``Sig_structure("CounterSignature",
+    protected, h'', bstr(signature))``, ``signature`` in COSE (P1363) form."""
+    return sig_structure("CounterSignature", protected, cbor2.dumps(signature))
+
+
+def time_stamp_token_imprint(token: bytes) -> Tuple[str, bytes]:
+    """``(hash algorithm, hashed message)`` of a DER ``TimeStampToken``.
+
+    Raises :class:`ValueError` if ``token`` is not a CMS ``SignedData``
+    carrying a ``TSTInfo``.
+    """
+    try:
+        info = cms.ContentInfo.load(token)
+        if info["content_type"].native != "signed_data":
+            raise ValueError("not a CMS SignedData")
+        encap = info["content"]["encap_content_info"]
+        if encap["content_type"].native != "tst_info":
+            raise ValueError("SignedData does not carry a TSTInfo")
+        tst_info = encap["content"].parsed
+        if not isinstance(tst_info, tsp.TSTInfo):
+            tst_info = tsp.TSTInfo.load(encap["content"].native)
+        imprint = tst_info["message_imprint"]
+        return imprint["hash_algorithm"]["algorithm"].native, imprint["hashed_message"].native
+    except (ValueError, TypeError, KeyError) as e:
+        raise ValueError(f"invalid timestamp token: {e}") from e
+
+
+def time_stamp_token_covers(token: bytes, message: bytes) -> bool:
+    """True if ``token``'s message imprint is the digest of ``message``."""
+    alg, digest = time_stamp_token_imprint(token)
+    try:
+        return hashlib.new(alg.replace("_", "-"), message).digest() == digest
+    except ValueError:
+        return False
+
+
+def _sign1_spans(data: bytes, protected: bytes) -> List[Tuple[int, int, list]]:
+    """``(start, end, [protected, unprotected, payload, signature])`` of every
+    tagged COSE_Sign1 in ``data`` with this exact protected header."""
+    # Tag 18 (0xd2), array of 4 (0x84), then the protected header bstr.
+    marker = b"\xd2\x84" + cbor2.dumps(protected)
+
+    spans = []
+    start = data.find(marker)
+    while start != -1:
+        stream = io.BytesIO(data[start:])
+        try:
+            value = cbor2.CBORDecoder(stream).decode()
+        except (cbor2.CBORDecodeError, ValueError, TypeError, EOFError):
+            value = None
+        if (
+            isinstance(value, cbor2.CBORTag)
+            and value.tag == COSE_SIGN1_TAG
+            and isinstance(value.value, (list, tuple))  # cbor2 decodes tag content as a tuple
+            and len(value.value) == 4
+        ):
+            spans.append((start, start + stream.tell(), list(value.value)))
+        start = data.find(marker, start + 1)
+    return spans
+
+
+def _padded_unprotected(base: dict, size: int, encode: Callable[[dict], bytes]) -> bytes:
+    """``encode(base + padding)`` at exactly ``size`` bytes, padding with
+    zero-filled ``pad`` (and, if needed to hit the size, ``pad2``) entries the
+    way c2pa does."""
+    for extra in ({}, {"pad2": b""}):
+        # An empty pad, then grow it; the bstr length prefix grows by up to
+        # 8 bytes along the way, so try the few lengths around the estimate.
+        need = size - len(encode({**base, **extra, "pad": b""}))
+        for n in range(need, max(need - 9, -1), -1):
+            candidate = encode({**base, **extra, "pad": bytes(n)})
+            if len(candidate) == size:
+                return candidate
+    raise ValueError("the timestamp token does not fit in the space c2pa reserved")
+
+
+def add_sigtst2(manifest: bytes, protected: bytes, signature: bytes, token: bytes) -> bytes:
+    """Write ``token`` as the ``sigTst2`` timestamp of the COSE_Sign1 in
+    ``manifest`` with this protected header and signature.
+
+    The COSE_Sign1 must carry c2pa's zero ``pad`` (the space c2pa reserves for
+    a timestamp) and no timestamp yet. The padding shrinks by as much as the
+    timestamp grows, so the result has the same length as ``manifest`` and
+    every offset and hash computed over the rest of it stays valid. The
+    unprotected header is not covered by the signature.
+
+    Raises :class:`ValueError` when there is no such COSE_Sign1 or the token
+    does not fit.
+    """
+    matches = [
+        (start, end, sign1)
+        for start, end, sign1 in _sign1_spans(manifest, protected)
+        if sign1[3] == signature
+        and isinstance(sign1[1], Mapping)
+        and "pad" in sign1[1]
+        and "sigTst" not in sign1[1]
+        and "sigTst2" not in sign1[1]
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            f"expected one untimestamped claim signature in the manifest, found {len(matches)}"
+        )
+    start, end, (prot, unprotected, payload, sig) = matches[0]
+
+    base = {k: v for k, v in unprotected.items() if k not in ("pad", "pad2")}
+    base = {"sigTst2": {"tstTokens": [{"val": token}]}, **base}
+
+    def encode(header: dict) -> bytes:
+        return cbor2.dumps(cbor2.CBORTag(COSE_SIGN1_TAG, [prot, header, payload, sig]))
+
+    patched = _padded_unprotected(base, end - start, encode)
+    return manifest[:start] + patched + manifest[end:]
 
 
 def to_p1363(signature: bytes, alg: str, signing_cert: Optional[bytes]) -> bytes:

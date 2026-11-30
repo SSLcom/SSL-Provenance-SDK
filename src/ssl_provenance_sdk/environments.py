@@ -3,58 +3,49 @@
 ``"production"`` (the default) signs with production credentials;
 ``"sandbox"`` is for testing. Credentials and access tokens are issued per
 environment and don't work in the other one.
+
+Both environments sign through the SSL.com Provenance API
+(:data:`PROVENANCE_API_URL`), whose ``/v1/c2pa/credentials/*`` and
+``/v1/c2pa/signatures/signHash`` routes relay to the CSC API matching the
+access token and return an RFC 3161 timestamp token with every signature.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional, Union
-from urllib.parse import urlsplit
+from typing import Union
 
-#: SSL.com sandbox OAuth2 token endpoint (pairs with ``https://cs-try.ssl.com``).
+#: SSL.com Provenance API base URL, shared by both environments.
+PROVENANCE_API_URL = "https://mss-stg.ssl.com"
+#: SSL.com sandbox OAuth2 token endpoint.
 SANDBOX_OAUTH_TOKEN_URL = "https://oauth-sandbox.ssl.com/oauth2/token"
-#: SSL.com production OAuth2 token endpoint (pairs with ``https://cs.ssl.com``).
+#: SSL.com production OAuth2 token endpoint.
 PRODUCTION_OAUTH_TOKEN_URL = "https://login.ssl.com/oauth2/token"
-#: SSL.com C2PA timestamp authority, shared by both environments. It requires
-#: a bearer token (:meth:`ProvenanceClient.set_tsa_token`).
-SSL_TSA_URL = "https://ts-c2pa.ssl.com/ecc"
 
 
 @dataclass(frozen=True)
 class Environment:
-    """A named set of endpoints. ``tsa_url`` may be ``None`` to disable
-    timestamping."""
+    """A named set of endpoints."""
 
     name: str
-    csc_endpoint: str
+    #: SSL.com Provenance API base URL (credentials and hash signing).
+    api_endpoint: str
     oauth_token_url: str
-    tsa_url: Optional[str]
 
 
 SANDBOX = Environment(
     name="sandbox",
-    csc_endpoint="https://cs-try.ssl.com",
+    api_endpoint=PROVENANCE_API_URL,
     oauth_token_url=SANDBOX_OAUTH_TOKEN_URL,
-    tsa_url=SSL_TSA_URL,
 )
 
 PRODUCTION = Environment(
     name="production",
-    csc_endpoint="https://cs.ssl.com",
+    api_endpoint=PROVENANCE_API_URL,
     oauth_token_url=PRODUCTION_OAUTH_TOKEN_URL,
-    tsa_url=SSL_TSA_URL,
 )
 
 _BUILT_IN = {env.name: env for env in (SANDBOX, PRODUCTION)}
-
-
-def tsa_requires_token(tsa_url: Optional[str]) -> bool:
-    """True if ``tsa_url`` is an SSL.com timestamp authority, which only
-    answers authenticated requests."""
-    if not tsa_url:
-        return False
-    host = (urlsplit(tsa_url).hostname or "").lower()
-    return host == "ssl.com" or host.endswith(".ssl.com")
 
 EnvironmentLike = Union[str, Environment]
 

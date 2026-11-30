@@ -1,6 +1,6 @@
 """Getting eSigner access tokens from SSL.com's OAuth2 token endpoint.
 
-The CSC API needs an OAuth access token (:meth:`SignRequest.set_access_token`).
+The SSL.com Provenance API needs an OAuth access token (:meth:`SignRequest.set_access_token`).
 These functions request one and return it as an :class:`AccessToken`::
 
     token = get_access_token(username, password, client_id, client_secret)

@@ -1,15 +1,16 @@
 """SSL.com Provenance SDK: sign assets with C2PA manifests using eSigner
-credentials through SSL.com's CSC API.
+credentials through the SSL.com Provenance API.
 
 The Python SDK counterpart of the SSL.com Provenance API (HTTP).
 """
 
 from .ai_disclosure import TRAINED_ALGORITHMIC_MEDIA, AiDisclosure
 from .client import ProvenanceClient, SignRequest
-from .csc_api import CredentialInfo, CscApi
+from .ssl_provenance_api import CredentialInfo, SslProvenanceApi, SignedHashes
 from .environments import (
     PRODUCTION,
     PRODUCTION_OAUTH_TOKEN_URL,
+    PROVENANCE_API_URL,
     SANDBOX,
     SANDBOX_OAUTH_TOKEN_URL,
     Environment,
@@ -18,12 +19,11 @@ from .errors import (
     AiDisclosureUnsupportedError,
     C2paSigningError,
     CawgUnsupportedError,
-    CscApiError,
+    SslProvenanceApiError,
     InvalidAiDisclosureError,
     InvalidCawgRoleError,
     InvalidCustomAssertionError,
     MissingCredentialIdError,
-    MissingTsaTokenError,
     NoCredentialError,
     OAuthError,
     ProvenanceError,
@@ -46,13 +46,15 @@ __all__ = [
     "SignRequest",
     "AiDisclosure",
     "TRAINED_ALGORITHMIC_MEDIA",
-    "CscApi",
+    "SslProvenanceApi",
     "CredentialInfo",
+    "SignedHashes",
     "SUPPORTED_MIME_TYPES",
     "AccessToken",
     "get_access_token",
     "refresh_access_token",
     "request_access_token",
+    "PROVENANCE_API_URL",
     "SANDBOX_OAUTH_TOKEN_URL",
     "PRODUCTION_OAUTH_TOKEN_URL",
     "Environment",
@@ -63,14 +65,13 @@ __all__ = [
     "C2PA_TSA_TRUST_LIST_URL",
     "ProvenanceError",
     "MissingCredentialIdError",
-    "MissingTsaTokenError",
     "InvalidCawgRoleError",
     "InvalidCustomAssertionError",
     "InvalidAiDisclosureError",
     "AiDisclosureUnsupportedError",
     "UnsupportedMediaTypeError",
     "CawgUnsupportedError",
-    "CscApiError",
+    "SslProvenanceApiError",
     "NoCredentialError",
     "OAuthError",
     "C2paSigningError",

@@ -28,20 +28,6 @@ class MissingCredentialIdError(ProvenanceError):
         super().__init__("credential ID not present in request")
 
 
-class MissingTsaTokenError(ProvenanceError):
-    """The SSL.com timestamp authority is configured without the TSA token it
-    requires (HTTP 400)."""
-
-    status_code = 400
-
-    def __init__(self, tsa_url: str) -> None:
-        super().__init__(
-            f"the SSL.com timestamp authority ({tsa_url}) requires a TSA token: "
-            "call set_tsa_token() on the client or the request, or pass "
-            "tsa_token= to ProvenanceClient"
-        )
-
-
 class InvalidCawgRoleError(ProvenanceError):
     """CAWG roles were supplied without a CAWG credential (HTTP 400)."""
 
@@ -97,15 +83,17 @@ class AiDisclosureUnsupportedError(ProvenanceError):
         super().__init__(f"AI disclosure not supported: {reason}")
 
 
-class CscApiError(ProvenanceError):
-    """The CSC API returned an error or an unexpected response (HTTP 500).
+class SslProvenanceApiError(ProvenanceError):
+    """The SSL.com Provenance API's credential or signing routes (which relay
+    the CSC API) returned an error or an unexpected response (HTTP 500).
 
-    ``prefix`` distinguishes the failure the way ``CscApiError``'s variants do
-    in the Rust service: ``"CSC API error"`` (the API answered with an error),
-    ``"HTTP error"`` (transport), ``"JSON error"`` and ``"Base64 decode error"``.
+    ``prefix`` distinguishes the failure: ``"Provenance API error"`` (the API
+    answered with an error), ``"HTTP error"`` (transport), ``"JSON error"``,
+    ``"Base64 decode error"`` and ``"Timestamp error"`` (a returned timestamp
+    token is unusable).
     """
 
-    def __init__(self, reason: str, prefix: str = "CSC API error") -> None:
+    def __init__(self, reason: str, prefix: str = "Provenance API error") -> None:
         super().__init__(f"{prefix}: {reason}")
 
 
