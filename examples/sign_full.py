@@ -22,17 +22,14 @@ HERE = Path(__file__).parent
 
 
 def main() -> int:
-    # "sandbox" (testing) or "production": selects the OAuth, CSC and TSA
-    # endpoints. The account and credential IDs must belong to the same
+    # "sandbox" (testing) or "production": selects the OAuth and Provenance
+    # API endpoints. The account and credential IDs must belong to the same
     # environment.
     environment = "production"
     username = "YOUR_ESIGNER_USERNAME"
     password = "YOUR_ESIGNER_PASSWORD"
     client_id = "YOUR_OAUTH_CLIENT_ID"
     client_secret = "YOUR_OAUTH_CLIENT_SECRET"
-    # SSL.com C2PA timestamping authority token,
-    # applies to every request; request.set_tsa_token() overrides it for one.
-    tsa_token = "YOUR_TSA_TOKEN"
     credential_id = "983da863-ce7f-42b5-b227-c9076c7b34af" # default SSL Provenance API C2PA certificate
     content_type = "image/jpeg"
     unsigned_asset_path = HERE / "sample.jpg"
@@ -63,10 +60,11 @@ def main() -> int:
 
     logging.basicConfig(level=logging.INFO)
 
-    client = ProvenanceClient(environment, tsa_token=tsa_token)
-    # Individual endpoints can still be overridden, e.g.:
-    #   client.set_csc_endpoint("https://cs-try.ssl.com")
-    #   client.set_tsa_url("https://ts-c2pa.ssl.com/ecc")
+    client = ProvenanceClient(environment)
+    # The Provenance API endpoint can still be overridden, e.g.:
+    #   client.set_api_endpoint("https://mss.ssl.com")
+    # Signatures and their RFC 3161 timestamps both come from the API's
+    # /v1/c2pa/signatures/signHash route; there is no TSA to configure.
 
     # Get an access token. It lasts about an hour; a long-running service would
     # call refresh_access_token(token.refresh_token, client_id, client_secret,

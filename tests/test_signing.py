@@ -7,7 +7,7 @@ import c2pa
 import cbor2
 import pytest
 
-from conftest import CSC_ENDPOINT, TOKEN
+from conftest import API_ENDPOINT, TOKEN
 from ssl_provenance_sdk import NoCredentialError, ProvenanceClient
 from ssl_provenance_sdk.manifest import build_c2pa_settings_json
 
@@ -16,9 +16,7 @@ from ssl_provenance_sdk.manifest import build_c2pa_settings_json
 def client(csc, pki):
     return (
         ProvenanceClient()
-        .set_csc_endpoint(CSC_ENDPOINT)
-        .set_tsa_url(None)
-        .set_tsa_token(None)
+        .set_api_endpoint(API_ENDPOINT)
         .set_trust_anchors(pki["anchors"])
         .set_session(csc)
     )
@@ -135,19 +133,19 @@ def test_sign_with_cawg_identity(client, pki, png_bytes, cawg_cred):
 
 
 def test_identity_signature_is_cose_sign1(pki):
-    from ssl_provenance_sdk.csc_api import CscApi
-    from conftest import FakeCscSession
-    from ssl_provenance_sdk.signer import CscSigner
+    from ssl_provenance_sdk.ssl_provenance_api import SslProvenanceApi
+    from conftest import FakeProvenanceApiSession
+    from ssl_provenance_sdk.signer import SslProvenanceSigner
 
     chain, _ = pki["credentials"]["identity-cred"]
-    api = CscApi(TOKEN, CSC_ENDPOINT, FakeCscSession(pki["credentials"]))
-    signer = CscSigner(api, "identity-cred", chain, "1.2.840.10045.4.3.2")
+    api = SslProvenanceApi(TOKEN, API_ENDPOINT, FakeProvenanceApiSession(pki["credentials"], pki["tsa"]))
+    signer = SslProvenanceSigner(api, "identity-cred", chain, "1.2.840.10045.4.3.2")
 
     cose = cbor2.loads(signer.identity_signature(cbor2.dumps({"x": 1})))
     assert cose.tag == 18
     protected, unprotected, payload, signature = cose.value
-    assert cbor2.loads(protected) == {1: -7, 33: chain}
-    assert unprotected == {}  # no TSA configured
+    assert cbor2.loads(protected) == {1: -7, 33: list(chain)}
+    assert set(unprotected) == {"sigTst2"}  # timestamp from signHash
     assert payload is None  # detached
     assert len(signature) == 64  # P1363 r||s for P-256
 

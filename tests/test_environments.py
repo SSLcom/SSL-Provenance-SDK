@@ -7,14 +7,12 @@ from ssl_provenance_sdk import (
     PRODUCTION_OAUTH_TOKEN_URL,
     SANDBOX,
     SANDBOX_OAUTH_TOKEN_URL,
+    PROVENANCE_API_URL,
     Environment,
-    MissingTsaTokenError,
     ProvenanceClient,
     get_access_token,
     refresh_access_token,
 )
-
-from ssl_provenance_sdk.environments import tsa_requires_token
 
 from test_oauth import RESPONSE, FakeResponse, FakeSession
 
@@ -22,16 +20,14 @@ from test_oauth import RESPONSE, FakeResponse, FakeSession
 def test_production_is_the_default():
     for client in (ProvenanceClient(), ProvenanceClient("production")):
         assert client.environment == PRODUCTION
-        assert client.csc_endpoint == "https://cs.ssl.com"
-        assert client.tsa_url == "https://ts-c2pa.ssl.com/ecc"
+        assert client.api_endpoint == "https://mss.ssl.com"
         assert client.oauth_token_url == PRODUCTION_OAUTH_TOKEN_URL
 
 
 def test_sandbox():
     client = ProvenanceClient("sandbox")
     assert client.environment == SANDBOX
-    assert client.csc_endpoint == "https://cs-try.ssl.com"
-    assert client.tsa_url == "https://ts-c2pa.ssl.com/ecc"
+    assert client.api_endpoint == PROVENANCE_API_URL == "https://mss.ssl.com"
     assert client.oauth_token_url == SANDBOX_OAUTH_TOKEN_URL
 
 
@@ -55,28 +51,24 @@ def test_trust_anchors_keyword_still_works():
 def test_overrides_and_set_environment():
     client = (
         ProvenanceClient("production")
-        .set_csc_endpoint("https://csc.example/")
-        .set_tsa_url(None)
+        .set_api_endpoint("https://api.example/")
         .set_oauth_token_url("https://oauth.example/token")
     )
     assert client.environment == PRODUCTION
-    assert client.csc_endpoint == "https://csc.example"
-    assert client.tsa_url is None
+    assert client.api_endpoint == "https://api.example"
     assert client.oauth_token_url == "https://oauth.example/token"
 
     # Switching environment replaces every override.
     client.set_environment("sandbox")
-    assert client.csc_endpoint == SANDBOX.csc_endpoint
-    assert client.tsa_url == SANDBOX.tsa_url
+    assert client.api_endpoint == SANDBOX.api_endpoint
     assert client.oauth_token_url == SANDBOX_OAUTH_TOKEN_URL
 
 
 def test_custom_environment():
-    env = Environment("onprem", "https://csc.internal/", "https://oauth.internal/token", None)
+    env = Environment("onprem", "https://api.internal/", "https://oauth.internal/token")
     client = ProvenanceClient(env)
     assert client.environment is env
-    assert client.csc_endpoint == "https://csc.internal"
-    assert client.tsa_url is None
+    assert client.api_endpoint == "https://api.internal"
     assert client.oauth_token_url == "https://oauth.internal/token"
 
 
@@ -100,90 +92,12 @@ def test_oauth_unknown_environment():
         get_access_token("u", "p", "c", "s", environment="staging", session=FakeSession(None))
 
 
-class _NoNetwork:
-    """A session that fails the test if the SDK tries to send anything."""
-
-    def post(self, *args, **kwargs):
-        raise AssertionError("unexpected network call")
-
-    get = post
-
-
-def _sign(client, request_tsa_token=None):
-    return (
-        client.set_session(_NoNetwork())
-        .new_request()
-        .set_tsa_token(request_tsa_token)
-        .set_access_token("token")
-        .set_c2pa_certificate_id("cred-1")
-        .set_content_type("image/jpeg")
-        .set_asset(b"\xff\xd8\xff")
-        .sign()
-    )
-
-
-@pytest.mark.parametrize(
-    "url, required",
-    [
-        ("https://ts-c2pa.ssl.com/ecc", True),
-        ("https://TS-C2PA.SSL.COM/rsa", True),
-        ("https://ssl.com/tsa", True),
-        ("http://timestamp.digicert.com", False),
-        ("https://notssl.com/tsa", False),
-        (None, False),
-    ],
-)
-def test_tsa_requires_token(url, required):
-    assert tsa_requires_token(url) is required
-
-
-@pytest.mark.parametrize("environment", ["production", "sandbox"])
-def test_ssl_tsa_without_token_fails_before_any_network_call(environment):
-    with pytest.raises(MissingTsaTokenError, match="ts-c2pa.ssl.com") as e:
-        _sign(ProvenanceClient(environment))
-    assert e.value.status_code == 400
-
-
-@pytest.mark.parametrize(
-    "client, request_token",
-    [
-        (ProvenanceClient(tsa_token="tsa-token"), None),
-        (ProvenanceClient().set_tsa_token("tsa-token"), None),
-        (ProvenanceClient(), "tsa-token"),  # request only
-        (ProvenanceClient(tsa_token="client-token"), "request-token"),  # both
-        (ProvenanceClient().set_tsa_url(None), None),  # timestamping off
-        (ProvenanceClient().set_tsa_url("http://timestamp.digicert.com"), None),  # other TSA
-    ],
-    ids=["constructor", "client-setter", "request-setter", "both", "no-tsa", "other-tsa"],
-)
-def test_tsa_token_check_passes(client, request_token):
-    # Past the TSA check, the first thing signing does is call the CSC API.
-    with pytest.raises(AssertionError, match="unexpected network call"):
-        _sign(client, request_token)
-
-
-def test_request_tsa_token_overrides_client():
-    client = ProvenanceClient(tsa_token="client-token")
-    request = client.new_request()
-    assert request.tsa_token is None  # falls back to the client's
-    assert request.set_tsa_token("request-token").tsa_token == "request-token"
-    assert request.set_tsa_token(None).tsa_token is None
-
-
-@pytest.mark.parametrize(
-    "client_token, request_token, sent",
-    [
-        ("client-token", None, "client-token"),
-        (None, "request-token", "request-token"),
-        ("client-token", "request-token", "request-token"),
-    ],
-)
-def test_tsa_token_sent_to_tsa(monkeypatch, client_token, request_token, sent):
-    import ssl_provenance_sdk.client as client_module
-
-    used = []
-    real = client_module.bearer_headers
-    monkeypatch.setattr(client_module, "bearer_headers", lambda t: used.append(t) or real(t))
-    with pytest.raises(AssertionError, match="unexpected network call"):
-        _sign(ProvenanceClient(tsa_token=client_token), request_token)
-    assert used == [sent]
+def test_tsa_settings_are_gone():
+    # Timestamps come from the Provenance API's signHash route; the SDK has
+    # no timestamp authority to configure.
+    client = ProvenanceClient()
+    for name in ("set_tsa_url", "set_tsa_token", "tsa_url", "set_csc_endpoint"):
+        assert not hasattr(client, name)
+    assert not hasattr(client.new_request(), "set_tsa_token")
+    with pytest.raises(TypeError):
+        ProvenanceClient(tsa_token="t")

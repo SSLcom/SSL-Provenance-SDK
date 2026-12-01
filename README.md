@@ -40,9 +40,8 @@ asset build a `SignRequest`, pass the asset as `bytes`, and get the signed asset
 | Python 3.10 or newer | See [Platform support](#10-platform-support-and-limitations) |
 | Access to the SSL.com Provenance API | See [SSL.com Provenance API](https://www.ssl.com/products/content-authenticity/content-credentials/provenance-api/) |
 | An eSigner **access token** | An OAuth access token to access the API (see [Access tokens](#access-tokens-oauth)) |
-| A **TSA token** | Authenticates to the SSL.com timestamp authority, which rejects unauthenticated requests. Set it once on the client, `ProvenanceClient(tsa_token=...)`, or per request with `set_tsa_token()`; see [Timestamp authority](#timestamp-authority-tsa) |
 | *(Optional)* a second credential for CAWG identity | If you want to optional add a creator organization or individual or both |
-| Outbound network access | To the API endpoints, the timestamp authority (TSA) and, when you call `download_trust_anchors`, the trust-list URLs; see [Trust anchors](#trust-anchors) |
+| Outbound network access | To the Provenance API (`https://mss.ssl.com`), the OAuth token endpoint and, when you call `download_trust_anchors`, the trust-list URLs; see [Trust anchors](#trust-anchors) |
 
 SSL.com provides two environments: **production** (the SDK default) and **sandbox**,
 for testing. Choose one with `ProvenanceClient("production")` or
@@ -62,7 +61,7 @@ pip install https://github.com/SSLcom/SSL-Provenance-SDK.git
 Or install from a built wheel or a source checkout instead:
 
 ```bash
-pip install ssl_provenance_sdk-1.0.0-py3-none-any.whl   # wheel from dist/
+pip install ssl_provenance_sdk-2.0.0-py3-none-any.whl   # wheel from dist/
 pip install /path/to/ssl_provenance_sdk                 # source checkout
 ```
 
@@ -84,7 +83,7 @@ installation.
 ```python
 from ssl_provenance_sdk import ProvenanceClient, get_access_token
 
-client = ProvenanceClient(tsa_token=tsa_token)     # access to the SSL.com C2PA TSA
+client = ProvenanceClient()                        # production; or ProvenanceClient("sandbox")
 access_token = get_access_token(username, password, client_id, client_secret)
 ```
 
@@ -110,7 +109,7 @@ Use a new request for each asset. Setters return the request, so calls chain.
 signed: bytes = request.sign()
 ```
 
-`sign()` blocks while it calls the Provenance API (and the SSL C2PA TSA). It returns the
+`sign()` blocks while it calls the Provenance API. It returns the
 asset with the C2PA manifest embedded, in the same format.
 
 ### Step 4 — Store the result and handle errors
@@ -180,12 +179,13 @@ signed = (
 )
 ```
 
-- The identity is signed through the API and carries its own RFC 3161 timestamp.
+- The identity is signed through the API and carries its own RFC 3161 timestamp, returned
+  by the API with the signature.
 - Use a separate credential when the creator's identity certificate differs from the
   claim-signing certificate, or the same ID to have one credential sign both.
 - Roles are passed through as-is, so custom role URIs are accepted. Setting roles without
   a CAWG credential is an error.
-- Each asset costs one extra signature, one TSA request and, for a separate
+- Each asset costs one extra signature and, for a separate
   credential, one credential lookup. The manifest grows by about 20 KB.
 
 ### Custom assertions
@@ -313,7 +313,7 @@ also display the result.
 
 ### Client configuration (`ProvenanceClient`)
 
-`ProvenanceClient(environment="production", trust_anchors=None, tsa_token=None)`. Every setting has a
+`ProvenanceClient(environment="production", trust_anchors=None)`. Every setting has a
 built-in default and changes only through its setter; the SDK reads nothing from
 environment variables. If your application keeps configuration in the environment, read
 it yourself and pass the values to the constructor and setters.
@@ -325,45 +325,60 @@ endpoints the client uses:
 
 | Endpoint | Sandbox | Production (default) | Override with |
 |---|---|---|---|
-| API | `https://cs-try.ssl.com` | `https://cs.ssl.com` | `set_csc_endpoint(url)` |
-| Timestamp authority (TSA) | `https://ts-c2pa.ssl.com` | `https://ts-c2pa.ssl.com` | `set_tsa_url(url)` (`None` disables timestamping) |
+| Provenance API | `https://mss.ssl.com` | `https://mss.ssl.com` | `set_api_endpoint(url)` |
 | OAuth token endpoint | `https://oauth-sandbox.ssl.com/oauth2/token` | `https://login.ssl.com/oauth2/token` | `set_oauth_token_url(url)` |
 
 ```python
-client = ProvenanceClient("production", tsa_token=tsa_token)  # all SSL production endpoints
+client = ProvenanceClient("production")  # all SSL production endpoints
 ```
 
 `set_environment(name)` switches an existing client and replaces any endpoint you
 overrode. Names are case-insensitive, and an unknown name raises `ValueError`. You can also
-pass an `Environment(name, csc_endpoint, oauth_token_url, tsa_url)` of your own; the
-built-in ones are exported as `SANDBOX` and `PRODUCTION`. The `environment`, `csc_endpoint`,
-`tsa_url` and `oauth_token_url` properties show the values in use.
+pass an `Environment(name, api_endpoint, oauth_token_url)` of your own; the
+built-in ones are exported as `SANDBOX` and `PRODUCTION`. The `environment`,
+`api_endpoint` and `oauth_token_url` properties show the values in use. Both
+environments use the same Provenance API host; the access token decides which
+credentials (sandbox or production) sign.
 
-#### Timestamp authority (SSL C2PA TSA)
+#### How signing and timestamping work
 
-Every signature is timestamped by the SSL C2PA TSA so it stays verifiable after the signing
-certificate expires. The C2PA Conformant SSL TSA only accepts authenticated requests, so signing needs a TSA token. This requires access to the [SSL C2PA TSA](https://www.ssl.com/products/content-authenticity/timestamping/).
+The SDK reads credentials and signs hashes through the Provenance API, which relays to
+SSL.com's CSC API. The client for these routes is `SslProvenanceApi` in the
+`ssl_provenance_sdk.ssl_provenance_api` module (also importable as
+`from ssl_provenance_sdk import SslProvenanceApi`):
 
-It is a static token, separate from the OAuth access token. Set it once on the client, which is enough when one token serves every request, or per request, for example when each of your customers has its own token:
+| Provenance API route (`POST`) | Used for |
+|---|---|
+| `/v1/c2pa/credentials/list` | `SslProvenanceApi.list_credentials()` |
+| `/v1/c2pa/credentials/info` | The credential's certificate chain and signing algorithm |
+| `/v1/c2pa/credentials/authorize` | A Signature Activation Data (SAD) token for each hash |
+| `/v1/c2pa/signatures/signHash` | The signature **and** its RFC 3161 timestamp token |
 
-```python
-client = ProvenanceClient("production", tsa_token=tsa_token)   # default for every request
-client.set_tsa_token(tsa_token)                                 # same, on an existing client
+Every signature is timestamped so it stays verifiable after the signing certificate
+expires. The SDK never contacts a timestamp authority (TSA) itself and needs no TSA
+token: with each `signHash` call it sends the signature's COSE protected header
+(`coseProtectedHeaders`), and the API returns a timestamp token covering the C2PA
+countersignature structure for that signature. The SDK embeds it as the signature's
+`sigTst2`:
 
-request = client.new_request().set_tsa_token(customer_tsa_token)  # this request only
-```
+- **CAWG identity signature:** the SDK builds this COSE_Sign1 itself and includes the token.
+- **C2PA claim signature:** c2pa builds this one and can only fetch timestamps from a
+  TSA itself, so the SDK signs the claim without a TSA. c2pa then reserves the
+  timestamp's space as zero padding, and the SDK writes the token into that padding in
+  the signed asset. The manifest keeps its exact length, so no offsets or hashes
+  change.
 
-A token set on the request wins over the client's; `request.set_tsa_token(None)` falls
-back to the client's.
+The SDK checks that each token covers its signature, and raises `SslProvenanceApiError` if the API
+returns a timestamp that doesn't (for example, an API version without
+`coseProtectedHeaders` support).
 
 #### Other settings
 
 | Setter | Default |
 |---|---|
-| `set_tsa_token(token)` | *(none)*; default TSA token for every request, required by the SSL.com C2PA TSA unless each request sets one. Also `ProvenanceClient(tsa_token=token)` |
 | `set_trust_anchors(pem)` | *(none)*; in-memory trust-anchor PEM bundle. Also `ProvenanceClient(trust_anchors=pem)` |
 | `set_timeout(seconds)` | 60 seconds, for API calls |
-| `set_session(session)` | A new `requests.Session`; supply one for API, TSA and OAuth calls (proxies, retries, CA bundles) |
+| `set_session(session)` | A new `requests.Session`; supply one for API and OAuth calls (proxies, retries, CA bundles) |
 
 | Method | Description |
 |---|---|
@@ -446,7 +461,6 @@ or logs.
 | Setter | Required | Description |
 |---|---|---|
 | `set_access_token(token)` | Yes | eSigner access token (a string or an `AccessToken`); `"Bearer "` is added if missing |
-| `set_tsa_token(token)` | Yes, here or on the client | TSA token for this request, overriding the client's; see [Timestamp authority](#timestamp-authority-tsa) |
 | `set_c2pa_certificate_id(id)` | Yes | Credential that signs the C2PA claim |
 | `set_content_type(mime)` | Yes | Asset MIME type; parameters such as `; charset=…` are ignored |
 | `set_asset(data)` | Yes | Asset as `bytes`, `bytearray` or `memoryview` |
@@ -463,7 +477,7 @@ or logs.
 | `sign()` | Signs and returns `bytes` |
 | `validate()` | Runs the input checks without signing; raises the same errors as `sign()` |
 
-Read-only properties mirror each setter: `access_token`, `tsa_token`, `c2pa_certificate_id`,
+Read-only properties mirror each setter: `access_token`, `c2pa_certificate_id`,
 `content_type`, `cawg_certificate_id`, `cawg_roles`, `custom_assertions`, `ai_disclosure`, `asset`.
 
 ### Supported content types
@@ -485,7 +499,7 @@ logging.getLogger("ssl_provenance_sdk").setLevel(logging.INFO)
 ```
 
 At `INFO` it reports whether an asset already had a manifest, custom assertion labels,
-CAWG use and TSA response sizes. Signing and TSA failures are logged at `ERROR`.
+and CAWG use. Signing failures are logged at `ERROR`.
 
 ## 8. Error handling
 
@@ -496,7 +510,6 @@ convenient when you expose signing through a web service) and `to_dict()`, which
 | Exception | `status_code` | Raised when | What to do |
 |---|---|---|---|
 | `MissingCredentialIdError` | 400 | No C2PA certificate ID was set | Fix the request |
-| `MissingTsaTokenError` | 400 | Neither the request nor the client has a TSA token | Call `set_tsa_token()` on the client or the request |
 | `InvalidCawgRoleError` | 400 | Roles were set without a CAWG certificate ID | Set a CAWG credential or drop the roles |
 | `InvalidCustomAssertionError` | 400 | A custom assertion is malformed (raised by the setter) | Fix the definition |
 | `InvalidAiDisclosureError` | 400 | An AI disclosure is malformed (raised by the setter) | Fix the software agent, description or timestamp |
@@ -505,11 +518,11 @@ convenient when you expose signing through a web service) and `to_dict()`, which
 | `TrustListDownloadError` | 502 | `download_trust_anchors` couldn't download a trust list, or it isn't a PEM bundle | Check network access and the URL; sign without trust anchors or keep the previous bundle |
 | `OAuthError` | 401 | `get_access_token`, `refresh_access_token` or `request_access_token` couldn't get a token (wrong credentials or client ID, expired refresh token, endpoint unreachable) | Check the credentials and token URL; log in again if the refresh token expired |
 | `NoCredentialError` | 500 | The credential's certificate chain couldn't be fetched (invalid or expired token, wrong credential ID or endpoint) | Refresh the token; check the ID and endpoint |
-| `CscApiError` | 500 | The API failed while signing | Retry; check quota and credential status |
-| `C2paSigningError` | 500 | c2pa rejected the manifest, or signing or timestamping failed | Inspect the message |
+| `SslProvenanceApiError` | 500 | The API failed while signing, or returned a timestamp that doesn't cover the signature | Retry; check quota and credential status |
+| `C2paSigningError` | 500 | c2pa rejected the manifest, or the claim timestamp couldn't be added | Inspect the message |
 
 Input errors (400, 415, 422) are detected before any network call, so they are cheap
-and safe to surface to end users. Of the 500 errors, `CscApiError` and TSA failures are
+and safe to surface to end users. Of the 500 errors, `SslProvenanceApiError` failures are
 often transient and worth one retry. A `C2paSigningError` saying c2pa rejected the
 manifest (for example, a custom assertion it can't accept) will fail again until the
 request changes.
@@ -520,7 +533,7 @@ request changes.
 |---|---|
 | `ModuleNotFoundError: No module named 'c2pa'` | The SDK isn't installed in the interpreter that runs your code. Install it into that environment, and in an IDE check that the project interpreter is the same one |
 | `NoCredentialError` with an `invalid_token` or 401-style message | The access token is missing, expired, or issued for the other environment (sandbox vs production) |
-| `C2paSigningError: ... TSA request failed` | The timestamp authority is unreachable or rejected the request. Check the TSA token, allow outbound HTTPS to the TSA host, or configure a reachable TSA with `set_tsa_url` |
+| `SslProvenanceApiError: Timestamp error: ... does not cover the COSE countersignature` | The Provenance API at `api_endpoint` doesn't support `coseProtectedHeaders` on `signatures/signHash`. Point the client at an API version that does |
 | Signed asset reads back as `Valid`, not `Trusted` | The reader doesn't trust your certificate's root. Configure the reader with the C2PA trust lists |
 
 ## 10. Platform support and limitations
@@ -542,9 +555,12 @@ signing uses features c2pa-python doesn't expose publicly yet. It is implemented
 [`src/ssl_provenance_sdk/_native.py`](src/ssl_provenance_sdk/_native.py), which calls the
 native c2pa library through c2pa-python's private internals (`c2pa.c2pa._lib`) and declares
 the C function signatures itself. Those internals can change in any c2pa-python release, so
-the dependency is pinned to a tested minor version. To move to a newer c2pa-python, check
-that the C signatures in `_native.py` still match the bundled library, run the full test
-suite, then widen the pin in `pyproject.toml`.
+the dependency is pinned to a tested minor version. Adding the claim timestamp also uses
+c2pa-python's deprecated `format_embeddable` to find the manifest inside JPEG and PNG
+assets; c2pa-rs 0.92 removes it, so moving past that release needs another way to locate
+the embedded manifest. To move to a newer c2pa-python, check that the C signatures in
+`_native.py` still match the bundled library, run the full test suite, then widen the pin
+in `pyproject.toml`.
 
 ## 11. Running the tests
 
@@ -554,17 +570,10 @@ pytest
 ```
 
 The tests cover input validation and parsing, plus end-to-end signing through c2pa
-against an in-process fake API with a throwaway PKI: new manifests, re-signing,
-CAWG identity (verified as trusted) and custom assertions. They need no
-credentials or network access.
-
-The live timestamp test is opt-in because it calls the real SSL.com C2PA TSA, using your
-TSA token:
-
-```bash
-SSL_PROVENANCE_LIVE_TSA=1 SSL_PROVENANCE_TSA_TOKEN=<token> pytest tests/test_timestamp.py
-SSL_PROVENANCE_LIVE_TSA=https://ts-c2pa.ssl.com/ecc SSL_PROVENANCE_TSA_TOKEN=<token> pytest tests/test_timestamp.py  # explicit TSA URL
-```
+against an in-process fake of the Provenance API (including a fake timestamp authority)
+with a throwaway PKI: new manifests, re-signing, CAWG identity (verified as trusted),
+custom assertions, and claim timestamps validated by c2pa for PNG, JPEG, WAV, SVG and
+PDF sidecars. They need no credentials or network access.
 
 ## 12. Building and publishing
 

@@ -1,8 +1,9 @@
-"""Setter-style SDK for embedding C2PA manifests signed through the CSC API.
+"""Setter-style SDK for embedding C2PA manifests signed through the SSL.com
+Provenance API.
 
 :class:`ProvenanceClient` holds configuration shared by many signing
-operations (environment endpoints, TSA, trust anchors); :class:`SignRequest`
-holds the inputs for one signing operation.
+operations (environment endpoints, trust anchors); :class:`SignRequest` holds
+the inputs for one signing operation.
 
 =========================  ===========================================
 Input                      SDK setter
@@ -16,10 +17,14 @@ Input                      SDK setter
 ``ai_disclosure``          :meth:`SignRequest.set_ai_disclosure`
 request body               :meth:`SignRequest.set_asset` (bytes)
 environment                :class:`ProvenanceClient` / :meth:`~ProvenanceClient.set_environment`
-CSC endpoint               :meth:`ProvenanceClient.set_csc_endpoint`
-TSA URL                    :meth:`ProvenanceClient.set_tsa_url`
-TSA token                  :meth:`SignRequest.set_tsa_token` or :meth:`ProvenanceClient.set_tsa_token`
+Provenance API endpoint    :meth:`ProvenanceClient.set_api_endpoint`
 =========================  ===========================================
+
+Credentials are read and hashes signed through the Provenance API's
+``/v1/c2pa/credentials/*`` and ``/v1/c2pa/signatures/signHash`` routes.
+``signHash`` returns an RFC 3161 timestamp token with every signature; the SDK
+embeds it as the signature's ``sigTst2`` and never contacts a timestamp
+authority itself.
 
 The asset goes in as ``bytes`` and the result comes back as ``bytes``: the
 signed asset with the manifest embedded or, for ``application/pdf``, the
@@ -28,7 +33,7 @@ sidecar C2PA manifest (``application/c2pa``).
 
 from __future__ import annotations
 
-import contextlib
+import base64
 import datetime
 import io
 import json
@@ -39,28 +44,22 @@ from typing import Any, Iterable, List, Mapping, Optional, Sequence, Union
 import c2pa
 import requests
 
-from . import _native
+from . import _native, cose
 from .ai_disclosure import AiDisclosure
 from .assertions import (
     normalize_custom_assertions,
     parse_cawg_roles,
     parse_encoded_custom_assertions,
 )
-from .csc_api import CscApi
-from .environments import (
-    Environment,
-    EnvironmentLike,
-    resolve_environment,
-    tsa_requires_token,
-)
+from .ssl_provenance_api import SslProvenanceApi
+from .environments import Environment, EnvironmentLike, resolve_environment
 from .errors import (
     C2paSigningError,
     AiDisclosureUnsupportedError,
     CawgUnsupportedError,
-    CscApiError,
+    SslProvenanceApiError,
     InvalidCawgRoleError,
     MissingCredentialIdError,
-    MissingTsaTokenError,
     NoCredentialError,
     ProvenanceError,
     UnsupportedMediaTypeError,
@@ -81,8 +80,7 @@ from .media import (
     wrap_jxl_codestream,
 )
 from .oauth import AccessToken
-from .signer import CAWG_X509_SIG_TYPE, CscSigner
-from .timestamp import TsaForwarder, bearer_headers
+from .signer import CAWG_X509_SIG_TYPE, SslProvenanceSigner
 
 logger = logging.getLogger(__name__)
 
@@ -91,24 +89,21 @@ class ProvenanceClient:
     """Service-level configuration shared by many signing operations.
 
     ``environment`` (``"production"``, the default, or ``"sandbox"``, or an
-    :class:`~ssl_provenance_sdk.environments.Environment`) sets the CSC API,
-    TSA and OAuth token endpoints. ``tsa_token`` authenticates to the
-    timestamp authority; the SSL.com TSA used by both environments requires
-    it. Every value has a built-in default and is set only through the
-    constructor and setters; nothing is read from environment variables.
-    Setters return the client, so calls can be chained::
+    :class:`~ssl_provenance_sdk.environments.Environment`) sets the
+    Provenance API and OAuth token endpoints. Every value has a built-in
+    default and is set only through the constructor and setters; nothing is
+    read from environment variables. Setters return the client, so calls can
+    be chained::
 
-        client = ProvenanceClient("production", tsa_token=tsa_token)
+        client = ProvenanceClient("production").set_trust_anchors(anchors)
     """
 
     def __init__(
         self,
         environment: EnvironmentLike = "production",
         trust_anchors: Optional[str] = None,
-        tsa_token: Optional[str] = None,
     ) -> None:
         self.set_environment(environment)
-        self._tsa_token: Optional[str] = tsa_token or None
         self._timeout: Optional[float] = 60
         self._session: Optional[requests.Session] = None
         self._trust_anchors: Optional[str] = None
@@ -119,24 +114,20 @@ class ProvenanceClient:
     def set_environment(self, environment: EnvironmentLike) -> "ProvenanceClient":
         """Switch to ``environment`` (a name, case-insensitive, or an
         :class:`~ssl_provenance_sdk.environments.Environment`), replacing the
-        CSC, TSA and OAuth endpoints, including any you overrode. Raises
+        Provenance API and OAuth endpoints, including any you overrode. Raises
         :class:`ValueError` for an unknown name."""
         env = resolve_environment(environment)
         self._environment = env
-        self._csc_endpoint = env.csc_endpoint.rstrip("/")
-        self._tsa_url: Optional[str] = env.tsa_url or None
+        self._api_endpoint = env.api_endpoint.rstrip("/")
         self._oauth_token_url = env.oauth_token_url
         return self
 
-    def set_csc_endpoint(self, endpoint: str) -> "ProvenanceClient":
-        """CSC API base URL (default: the environment's)."""
-        self._csc_endpoint = endpoint.rstrip("/")
-        return self
-
-    def set_tsa_url(self, url: Optional[str]) -> "ProvenanceClient":
-        """Timestamp authority URL (default: the environment's,
-        ``https://ts-c2pa.ssl.com/ecc``). ``None`` disables timestamping."""
-        self._tsa_url = url or None
+    def set_api_endpoint(self, endpoint: str) -> "ProvenanceClient":
+        """SSL.com Provenance API base URL (default: the environment's,
+        ``https://mss.ssl.com``). Credentials are read and hashes signed
+        through its ``/v1/c2pa/credentials/*`` and
+        ``/v1/c2pa/signatures/signHash`` routes."""
+        self._api_endpoint = endpoint.rstrip("/")
         return self
 
     def set_oauth_token_url(self, url: str) -> "ProvenanceClient":
@@ -144,15 +135,6 @@ class ProvenanceClient:
         :attr:`oauth_token_url` to
         :func:`~ssl_provenance_sdk.oauth.get_access_token` as ``token_url``."""
         self._oauth_token_url = url
-        return self
-
-    def set_tsa_token(self, token: Optional[str]) -> "ProvenanceClient":
-        """Default TSA token for every request, sent to the TSA as a bearer
-        token; :meth:`SignRequest.set_tsa_token` overrides it per request.
-        Required, here or on the request, by the SSL.com TSA (``*.ssl.com``):
-        signing without it raises :class:`MissingTsaTokenError`. Also accepted
-        as ``ProvenanceClient(tsa_token=...)``."""
-        self._tsa_token = token or None
         return self
 
     def set_trust_anchors(self, pem_bundle: Optional[str]) -> "ProvenanceClient":
@@ -169,12 +151,12 @@ class ProvenanceClient:
         return self
 
     def set_timeout(self, seconds: Optional[float]) -> "ProvenanceClient":
-        """Timeout for CSC API calls, in seconds (default 60)."""
+        """Timeout for Provenance API calls, in seconds (default 60)."""
         self._timeout = seconds
         return self
 
     def set_session(self, session: requests.Session) -> "ProvenanceClient":
-        """``requests`` session used for CSC and TSA calls
+        """``requests`` session used for Provenance API calls
         (proxies, retries, custom CA bundles...)."""
         self._session = session
         return self
@@ -191,12 +173,8 @@ class ProvenanceClient:
         return self._oauth_token_url
 
     @property
-    def csc_endpoint(self) -> str:
-        return self._csc_endpoint
-
-    @property
-    def tsa_url(self) -> Optional[str]:
-        return self._tsa_url
+    def api_endpoint(self) -> str:
+        return self._api_endpoint
 
     @property
     def trust_anchors(self) -> Optional[str]:
@@ -225,9 +203,6 @@ class ProvenanceClient:
             ProvenanceError: a subclass naming the failure.
         """
         plan = request.validate()
-        tsa_token = request.tsa_token or self._tsa_token
-        if not tsa_token and tsa_requires_token(self._tsa_url):
-            raise MissingTsaTokenError(self._tsa_url)
         credential_id = plan.credential_id
         content_type = plan.content_type
         cawg_credential_id = plan.cawg_credential_id
@@ -244,42 +219,27 @@ class ProvenanceClient:
             )
 
         session = self._session or requests.Session()
-        api = CscApi(request.access_token or "", self._csc_endpoint, session, self._timeout)
-        tsa_headers = bearer_headers(tsa_token)
+        api = SslProvenanceApi(request.access_token or "", self._api_endpoint, session, self._timeout)
 
         # Fetch certificate chain + signing algorithm.
         try:
             info = api.get_credential_info(credential_id)
-        except CscApiError as e:
+        except SslProvenanceApiError as e:
             raise NoCredentialError(str(e)) from e
 
-        signer = CscSigner(
-            api,
-            credential_id,
-            info.certs,
-            info.signature_algorithm,
-            self._tsa_url,
-            tsa_headers,
-            session,
-        )
+        signer = SslProvenanceSigner(api, credential_id, info.certs, info.signature_algorithm)
 
         # Build the identity-assertion signer for the requested CAWG
         # credential, reusing the claim signer when it names the same one.
-        cawg_signer: Optional[CscSigner] = None
+        cawg_signer: Optional[SslProvenanceSigner] = None
         if cawg_credential_id is not None:
             if cawg_credential_id != credential_id:
                 try:
                     cawg_info = api.get_credential_info(cawg_credential_id)
-                except CscApiError as e:
+                except SslProvenanceApiError as e:
                     raise NoCredentialError(str(e)) from e
-                cawg_signer = CscSigner(
-                    api,
-                    cawg_credential_id,
-                    cawg_info.certs,
-                    cawg_info.signature_algorithm,
-                    self._tsa_url,
-                    tsa_headers,
-                    session,
+                cawg_signer = SslProvenanceSigner(
+                    api, cawg_credential_id, cawg_info.certs, cawg_info.signature_algorithm
                 )
             else:
                 cawg_signer = signer
@@ -291,37 +251,25 @@ class ProvenanceClient:
         settings_json = self.c2pa_settings_json()
 
         try:
-            with contextlib.ExitStack() as stack:
-                # c2pa's callback signer takes only a TSA URL; route the claim
-                # timestamp through a loopback forwarder to add the bearer token.
-                c2pa_tsa_url = self._tsa_url
-                if self._tsa_url and tsa_headers:
-                    forwarder = stack.enter_context(
-                        TsaForwarder(self._tsa_url, tsa_headers, session)
-                    )
-                    c2pa_tsa_url = forwarder.url
-
-                if content_type == PDF_MIME_TYPE:
-                    return _sign_pdf_sidecar(
-                        settings_json,
-                        signer,
-                        c2pa_tsa_url,
-                        asset,
-                        custom_assertions,
-                        ai_disclosure,
-                    )
-
-                return _sign_embedded(
+            if content_type == PDF_MIME_TYPE:
+                return _sign_pdf_sidecar(
                     settings_json,
                     signer,
-                    cawg_signer,
-                    cawg_roles,
-                    c2pa_tsa_url,
-                    content_type,
                     asset,
                     custom_assertions,
                     ai_disclosure,
                 )
+
+            return _sign_embedded(
+                settings_json,
+                signer,
+                cawg_signer,
+                cawg_roles,
+                content_type,
+                asset,
+                custom_assertions,
+                ai_disclosure,
+            )
         except c2pa.C2paError as e:
             cause = _signing_cause(signer, cawg_signer)
             logger.error("Signing failed: %s", cause or e)
@@ -330,8 +278,8 @@ class ProvenanceClient:
             raise C2paSigningError(str(cause or e)) from e
 
 
-def _signing_cause(*signers: Optional[CscSigner]) -> Optional[BaseException]:
-    """The exception raised inside a CSC callback, if any; c2pa reports only
+def _signing_cause(*signers: Optional[SslProvenanceSigner]) -> Optional[BaseException]:
+    """The exception raised inside a signing callback, if any; c2pa reports only
     that the callback failed."""
     for s in signers:
         if s is not None and s.last_error is not None:
@@ -343,10 +291,53 @@ def _context(settings_json: str) -> c2pa.Context:
     return c2pa.Context(c2pa.Settings.from_json(settings_json))
 
 
+def _timestamp_manifest(manifest: bytes, signer: SslProvenanceSigner) -> bytes:
+    """``manifest`` with the claim signature's ``sigTst2`` timestamp (the
+    token ``signHash`` returned for it) written into c2pa's padding."""
+    claim = signer.last_signature
+    if claim is None:
+        raise C2paSigningError("the claim signature has no timestamp token")
+    try:
+        return cose.add_sigtst2(
+            manifest, claim.protected, claim.signature, claim.time_stamp_token
+        )
+    except ValueError as e:
+        raise C2paSigningError(f"cannot add the claim timestamp: {e}") from e
+
+
+def _timestamp_asset(fmt: str, signed: bytes, manifest: bytes, signer: SslProvenanceSigner) -> bytes:
+    """``signed`` (an asset with ``manifest`` embedded) with the claim
+    timestamp added to the embedded manifest.
+
+    The patched manifest has the same length, so it replaces the embedded
+    copy in place: first in the format's embedded form (which carries any
+    per-format framing and checksums, e.g. JPEG APP11 segments or the PNG
+    chunk CRC), else as raw bytes for formats that store the manifest
+    contiguously without a checksum (BMFF, RIFF, TIFF...), else base64-encoded
+    (SVG).
+    """
+    patched = _timestamp_manifest(manifest, signer)
+
+    candidates = []
+    old_embedded = _native.format_embeddable(fmt, manifest)
+    new_embedded = _native.format_embeddable(fmt, patched)
+    if old_embedded and new_embedded and len(old_embedded) == len(new_embedded):
+        candidates.append((old_embedded, new_embedded))
+    candidates.append((manifest, patched))
+    # SVG carries the manifest base64-encoded inside its XML.
+    candidates.append((base64.b64encode(manifest), base64.b64encode(patched)))
+
+    for old, new in candidates:
+        if signed.count(old) == 1:
+            return signed.replace(old, new)
+    raise C2paSigningError(
+        f"cannot locate the manifest in the signed {fmt} asset to add the claim timestamp"
+    )
+
+
 def _sign_pdf_sidecar(
     settings_json: str,
-    signer: CscSigner,
-    tsa_url: Optional[str],
+    signer: SslProvenanceSigner,
     asset: bytes,
     custom_assertions: Sequence[dict],
     ai_disclosure: Optional[AiDisclosure] = None,
@@ -359,7 +350,7 @@ def _sign_pdf_sidecar(
     builder = c2pa.Builder(
         manifest_definition(base, custom_assertions), _context(settings_json)
     )
-    c2pa_signer = signer.to_c2pa_signer(tsa_url)
+    c2pa_signer = signer.to_c2pa_signer()
     try:
         if ai_disclosure is None:
             # Capture the incoming (manifest-less) PDF as a parentOf ingredient
@@ -382,9 +373,10 @@ def _sign_pdf_sidecar(
             "hash": [],
             "pad": [],
         }
-        return _native.sign_data_hashed_embeddable(
+        manifest = _native.sign_data_hashed_embeddable(
             builder, c2pa_signer, json.dumps(data_hash), fmt, asset
         )
+        return _timestamp_manifest(manifest, signer)
     finally:
         c2pa_signer.close()
         builder.close()
@@ -392,10 +384,9 @@ def _sign_pdf_sidecar(
 
 def _sign_embedded(
     settings_json: str,
-    signer: CscSigner,
-    cawg_signer: Optional[CscSigner],
+    signer: SslProvenanceSigner,
+    cawg_signer: Optional[SslProvenanceSigner],
     cawg_roles: Sequence[str],
-    tsa_url: Optional[str],
     content_type: str,
     asset: bytes,
     custom_assertions: Sequence[dict],
@@ -447,13 +438,13 @@ def _sign_embedded(
             parent_ingredient_json(content_type, fmt), fmt, io.BytesIO(asset)
         )
 
-    c2pa_signer = signer.to_c2pa_signer(tsa_url)
+    c2pa_signer = signer.to_c2pa_signer()
     try:
         if cawg_signer is not None:
             # The CAWG identity assertion is a dynamic assertion
             # (`cawg.identity`): the identity credential COSE-signs the signer
-            # payload (referencing the hard-binding assertion) with its own TSA
-            # countersignature, while the claim is signed as usual.
+            # payload (referencing the hard-binding assertion) with its own
+            # sigTst2 timestamp, while the claim is signed as usual.
             _native.add_credential_holder_identity(
                 c2pa_signer,
                 CAWG_X509_SIG_TYPE,
@@ -463,8 +454,8 @@ def _sign_embedded(
             )
 
         out = io.BytesIO()
-        builder.sign(c2pa_signer, fmt, io.BytesIO(asset), out)
-        return out.getvalue()
+        manifest = builder.sign(c2pa_signer, fmt, io.BytesIO(asset), out)
+        return _timestamp_asset(fmt, out.getvalue(), manifest, signer)
     finally:
         c2pa_signer.close()
         builder.close()
@@ -511,7 +502,6 @@ class SignRequest:
     def __init__(self, client: Optional[ProvenanceClient] = None) -> None:
         self._client = client
         self._access_token: Optional[str] = None
-        self._tsa_token: Optional[str] = None
         self._c2pa_certificate_id: Optional[str] = None
         self._content_type: Optional[str] = None
         self._cawg_certificate_id: Optional[str] = None
@@ -523,7 +513,7 @@ class SignRequest:
     # -- setters -----------------------------------------------------------------------
 
     def set_access_token(self, token: Union[str, "AccessToken"]) -> "SignRequest":
-        """CSC API access token.
+        """SSL.com eSigner (OAuth2) access token, sent to the Provenance API.
 
         Accepts the bare token, ``"Bearer <token>"``, or an
         :class:`~ssl_provenance_sdk.oauth.AccessToken` from
@@ -535,13 +525,6 @@ class SignRequest:
         if token and not token.lower().startswith("bearer "):
             token = f"Bearer {token}"
         self._access_token = token
-        return self
-
-    def set_tsa_token(self, token: Optional[str]) -> "SignRequest":
-        """TSA token for this request, overriding the client's
-        (:meth:`ProvenanceClient.set_tsa_token`). ``None`` falls back to the
-        client's. Required, here or on the client, by the SSL.com TSA."""
-        self._tsa_token = token or None
         return self
 
     def set_c2pa_certificate_id(self, credential_id: str) -> "SignRequest":
@@ -659,11 +642,6 @@ class SignRequest:
     @property
     def access_token(self) -> Optional[str]:
         return self._access_token
-
-    @property
-    def tsa_token(self) -> Optional[str]:
-        """The request's own TSA token (``None`` means the client's is used)."""
-        return self._tsa_token
 
     @property
     def c2pa_certificate_id(self) -> Optional[str]:

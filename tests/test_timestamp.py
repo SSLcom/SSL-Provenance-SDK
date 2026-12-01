@@ -1,132 +1,246 @@
-"""Timestamp request encoding, the TSA forwarder, and (opt-in) a live TSA run."""
+"""Timestamps from the Provenance API's signHash route.
 
-import hashlib
+The SDK never contacts a TSA: ``signatures/signHash`` returns a token over the
+COSE countersignature structure of each signature, which the SDK embeds as
+``sigTst2`` (CAWG identity signature directly, the C2PA claim signature by
+filling c2pa's reserved padding).
+"""
+
+import base64
 import io
 import json
-import os
+import pathlib
+import wave
 
-import c2pa
+import cbor2
 import pytest
-import requests
-from asn1crypto import tsp
 
-from conftest import CSC_ENDPOINT, TOKEN
-from ssl_provenance_sdk import MissingTsaTokenError, ProvenanceClient
-from ssl_provenance_sdk.environments import tsa_requires_token
-from ssl_provenance_sdk.manifest import build_c2pa_settings_json
-from ssl_provenance_sdk.timestamp import TsaForwarder, build_time_stamp_request
+from conftest import API_ENDPOINT, ROUTE_PREFIX, TOKEN, FakeProvenanceApiSession
+from ssl_provenance_sdk import SslProvenanceApi, SslProvenanceApiError, ProvenanceClient, ProvenanceError
+from ssl_provenance_sdk import cose
+from ssl_provenance_sdk.signer import SslProvenanceSigner
+from test_signing import _active, _failures, _read
 
-#: Set to a TSA URL (or "1" for SSL.com's default) to run the live TSA test.
-LIVE_TSA = os.environ.get("SSL_PROVENANCE_LIVE_TSA")
-LIVE_TSA_URL = (
-    LIVE_TSA if LIVE_TSA and LIVE_TSA.startswith("http") else "https://ts-c2pa.ssl.com/ecc"
-)
-#: Bearer token for the live TSA; required by the SSL.com TSA.
-LIVE_TSA_TOKEN = os.environ.get("SSL_PROVENANCE_TSA_TOKEN")
+EXAMPLES = pathlib.Path(__file__).resolve().parent.parent / "examples"
 
 
-def test_time_stamp_request_encoding():
-    req = tsp.TimeStampReq.load(build_time_stamp_request(b"hello"))
-    assert req["version"].native == "v1"
-    imprint = req["message_imprint"]
-    assert imprint["hash_algorithm"]["algorithm"].native == "sha256"
-    assert imprint["hashed_message"].native == hashlib.sha256(b"hello").digest()
-    assert req["cert_req"].native is True
-    assert req["nonce"].native is not None
+def _success_codes(store):
+    results = store.get("validation_results", {}).get("activeManifest", {})
+    return {r["code"] for r in results.get("success", [])}
 
 
-class _Upstream:
-    def __init__(self):
-        self.calls = []
-
-    def post(self, url, data=None, headers=None, timeout=None):
-        self.calls.append((url, data, headers))
-        resp = requests.Response()
-        resp.status_code = 200
-        resp._content = b"tsa-reply"
-        return resp
+def _all_codes(store):
+    results = store.get("validation_results", {}).get("activeManifest", {})
+    return {r["code"] for kind in results.values() for r in kind}
 
 
-def test_forwarder_adds_headers():
-    upstream = _Upstream()
-    with TsaForwarder("http://tsa.test/rsa", {"Authorization": "Bearer t"}, upstream) as fwd:
-        resp = requests.post(
-            fwd.url,
-            data=b"query",
-            headers={"Content-Type": "application/timestamp-query"},
-            timeout=5,
-        )
-    assert resp.status_code == 200
-    assert resp.content == b"tsa-reply"
-    url, body, headers = upstream.calls[0]
-    assert url == "http://tsa.test/rsa"
-    assert body == b"query"
-    assert headers["Authorization"] == "Bearer t"
-    assert headers["Content-Type"] == "application/timestamp-query"
-
-
-@pytest.mark.skipif(not LIVE_TSA, reason="set SSL_PROVENANCE_LIVE_TSA=1 (or a TSA URL) to use a live TSA")
-@pytest.mark.parametrize("use_token", [False, True], ids=["no-token", "token"])
-def test_live_tsa_timestamps_claim_and_identity(csc, pki, png_bytes, use_token):
-    if use_token and not LIVE_TSA_TOKEN:
-        pytest.skip("set SSL_PROVENANCE_TSA_TOKEN to run with a TSA token")
-    if not use_token and tsa_requires_token(LIVE_TSA_URL):
-        pytest.skip("this TSA requires a bearer token")
-    bearer = LIVE_TSA_TOKEN if use_token else None
-    client = (
-        ProvenanceClient()
-        .set_csc_endpoint(CSC_ENDPOINT)
-        .set_tsa_url(LIVE_TSA_URL)
-        .set_tsa_token(bearer)  # exercises the forwarder when set
-        .set_trust_anchors(pki["anchors"])
+@pytest.fixture()
+def client(csc, pki):
+    return (
+        ProvenanceClient(trust_anchors=pki["anchors"])
+        .set_api_endpoint(API_ENDPOINT)
         .set_session(csc)
     )
-    # The CSC fake only answers CSC calls; send TSA traffic to the network.
-    original_post = csc.post
-    tsa_calls = []
 
-    def post(url, headers=None, data=None, timeout=None):
-        if url.startswith(CSC_ENDPOINT):
-            return original_post(url, headers=headers, data=data, timeout=timeout)
-        tsa_calls.append(headers)
-        return requests.post(url, headers=headers, data=data, timeout=timeout)
 
-    csc.post = post
-
-    signed = (
+def _sign(client, content_type, asset, cawg=False):
+    request = (
         client.new_request()
         .set_access_token(TOKEN)
         .set_c2pa_certificate_id("claim-cred")
-        .set_cawg_certificate_id("identity-cred")
-        .add_cawg_role("cawg.creator")
-        .set_content_type("image/png")
-        .set_asset(png_bytes)
-        .sign()
+        .set_content_type(content_type)
+        .set_asset(asset)
+    )
+    if cawg:
+        request.set_cawg_certificate_id("identity-cred")
+    return request.sign()
+
+
+@pytest.fixture(scope="session")
+def wav_bytes():
+    out = io.BytesIO()
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"\0\0" * 800)
+    return out.getvalue()
+
+
+# -- Provenance API routes ----------------------------------------------------------
+
+
+def test_routes_are_provenance_api(csc, pki):
+    api = SslProvenanceApi(TOKEN, API_ENDPOINT + "/", csc)
+    assert api.list_credentials("C2PA_L1") == ["claim-cred", "identity-cred"]
+    api.get_credential_info("claim-cred")
+    assert [path for path, _ in csc.calls] == ["/credentials/list", "/credentials/info"]
+    assert csc.calls[0][1] == {"clientData": "C2PA_L1"}
+
+
+def test_sign_hash_sends_cose_headers_and_returns_timestamps(csc):
+    api = SslProvenanceApi(TOKEN, API_ENDPOINT, csc)
+    protected = cose.protected_header("es256", [b"cert"])
+    h = base64.b64encode(b"\x01" * 32).decode()
+
+    signed = api.sign_hash("claim-cred", "sad", [h], "1.2.840.10045.4.3.2", [protected])
+
+    body = csc.calls[-1][1]
+    assert body["coseProtectedHeaders"] == [base64.b64encode(protected).decode()]
+    assert len(signed.signatures) == len(signed.timestamps) == 1
+
+    # Without headers the field is not sent at all.
+    api.sign_hash("claim-cred", "sad", [h], "1.2.840.10045.4.3.2")
+    assert "coseProtectedHeaders" not in csc.calls[-1][1]
+
+
+def test_sign_hash_rejects_malformed_timestamps():
+    class Session:
+        def post(self, *args, **kwargs):
+            from conftest import FakeResponse
+
+            return FakeResponse(200, {"signatures": ["AA=="], "timestamps": [1]})
+
+    with pytest.raises(SslProvenanceApiError, match="timestamps"):
+        SslProvenanceApi(TOKEN, API_ENDPOINT, Session()).sign_hash("c", "s", ["AA=="], "1.2")
+
+
+# -- COSE helpers ---------------------------------------------------------------------
+
+
+def test_signature1_protected_header():
+    protected = cose.protected_header("es256", [b"cert"])
+    tbs = cose.sig_structure("Signature1", protected, b"payload")
+    assert cose.signature1_protected_header(tbs) == protected
+    assert cose.signature1_protected_header(b"not cbor\xff") is None
+    assert cose.signature1_protected_header(cbor2.dumps(["Other", b"", b"", b""])) is None
+
+
+def test_token_covers_countersign_data(pki):
+    data = cose.countersign_data(b"\xa1\x01\x26", b"sig")
+    token = pki["tsa"].token(data)
+    assert cose.time_stamp_token_covers(token, data)
+    assert not cose.time_stamp_token_covers(token, b"sig")
+    with pytest.raises(ValueError):
+        cose.time_stamp_token_imprint(b"garbage")
+
+
+def _padded_sign1(protected, signature, pad):
+    return cbor2.dumps(
+        cbor2.CBORTag(18, [protected, {"pad": bytes(pad)}, None, signature])
     )
 
-    ctx = c2pa.Context(
-        c2pa.Settings.from_json(build_c2pa_settings_json(pki["anchors"]))
-    )
-    reader = c2pa.Reader("image/png", io.BytesIO(signed), None, context=ctx)
-    store = json.loads(reader.json())
-    reader.close()
-    active = store["manifests"][store["active_manifest"]]
 
-    # Claim signature carries a timestamp.
-    assert active["signature_info"].get("time")
+@pytest.mark.parametrize("pad", [300, 5000, 10348])
+def test_add_sigtst2_keeps_length(pad):
+    protected = cose.protected_header("es256", [b"cert"])
+    sign1 = _padded_sign1(protected, b"s" * 64, pad)
+    manifest = b"head" + sign1 + b"tail"
+    token = bytes(range(256)) * 1
 
-    # The identity signature's TSA request always goes through the session;
-    # c2pa sends the claim's itself, through the session only when the bearer
-    # token routes it via the forwarder. Each carries the token when set.
-    assert len(tsa_calls) == (2 if bearer else 1)
-    for headers in tsa_calls:
-        assert headers.get("Authorization") == (f"Bearer {bearer}" if bearer else None)
+    patched = cose.add_sigtst2(manifest, protected, b"s" * 64, token)
 
-    # Identity signature carries a sigTst2 countersignature.
-    identity = next(a for a in active["assertions"] if a["label"].startswith("cawg.identity"))
-    assert identity["data"]["signer_payload"]["sig_type"] == "cawg.x509.cose"
-    codes = {
-        r["code"]
-        for r in store["validation_results"]["activeManifest"].get("success", [])
-    }
-    assert any(code.startswith("timeStamp.") for code in codes), codes
+    assert len(patched) == len(manifest)
+    assert patched.startswith(b"head") and patched.endswith(b"tail")
+    value = cbor2.loads(patched[4:-4])
+    assert value.value[1]["sigTst2"]["tstTokens"][0]["val"] == token
+    assert list(value.value[1]) == ["sigTst2", "pad"]
+    assert value.value[3] == b"s" * 64
+
+
+def test_add_sigtst2_picks_the_matching_signature():
+    protected = cose.protected_header("es256", [b"cert"])
+    older = _padded_sign1(protected, b"o" * 64, 600)  # same cert, earlier manifest
+    claim = _padded_sign1(protected, b"c" * 64, 600)
+    manifest = older + claim
+
+    patched = cose.add_sigtst2(manifest, protected, b"c" * 64, b"token")
+    assert patched[: len(older)] == older
+    assert patched[len(older):] != claim
+
+
+def test_add_sigtst2_errors():
+    protected = cose.protected_header("es256", [b"cert"])
+    manifest = _padded_sign1(protected, b"s" * 64, 100)
+    with pytest.raises(ValueError, match="does not fit"):
+        cose.add_sigtst2(manifest, protected, b"s" * 64, b"t" * 200)
+    with pytest.raises(ValueError, match="found 0"):
+        cose.add_sigtst2(manifest, protected, b"x" * 64, b"t")
+
+
+# -- signer ---------------------------------------------------------------------------
+
+
+def test_identity_signature_embeds_sign_hash_token(pki):
+    chain, _ = pki["credentials"]["identity-cred"]
+    csc = FakeProvenanceApiSession(pki["credentials"], pki["tsa"])
+    signer = SslProvenanceSigner(SslProvenanceApi(TOKEN, API_ENDPOINT, csc), "identity-cred", chain, "1.2.840.10045.4.3.2")
+
+    sign1 = cbor2.loads(signer.identity_signature(cbor2.dumps({"x": 1})))
+    protected, unprotected, _, signature = sign1.value
+    token = unprotected["sigTst2"]["tstTokens"][0]["val"]
+    assert token == signer.last_signature.time_stamp_token
+    assert cose.time_stamp_token_covers(token, cose.countersign_data(protected, signature))
+    # One signHash call returned both; nothing else was contacted.
+    assert [p for p, _ in csc.calls] == ["/credentials/authorize", "/signatures/signHash"]
+
+
+def test_api_without_cose_timestamps_is_an_error(client, csc, png_bytes):
+    csc.timestamp_raw_signature = True
+    with pytest.raises(ProvenanceError, match="does not cover the COSE countersignature"):
+        _sign(client, "image/png", png_bytes)
+
+
+# -- end to end -----------------------------------------------------------------------
+
+
+def _assert_claim_timestamped(store):
+    assert _failures(store) == []
+    assert _active(store)["signature_info"].get("time")
+    assert "timeStamp.validated" in _success_codes(store)
+    # The fake TSA is not on a trust list (timeStamp.untrusted); the token must
+    # still match the claim signature exactly.
+    codes = _all_codes(store)
+    assert not codes & {"timeStamp.mismatch", "timeStamp.malformed", "timeStamp.outsideValidity"}, codes
+
+
+@pytest.mark.parametrize("cawg", [False, True], ids=["claim", "claim+cawg"])
+def test_png_claim_timestamp(client, pki, png_bytes, cawg):
+    signed = _sign(client, "image/png", png_bytes, cawg)
+    _assert_claim_timestamped(_read(pki, "image/png", signed))
+
+
+def test_jpeg_claim_timestamp(client, pki):
+    # The manifest (with its thumbnail) spans several APP11 segments.
+    jpeg = (EXAMPLES / "sample.jpg").read_bytes()
+    signed = _sign(client, "image/jpeg", jpeg, cawg=True)
+    _assert_claim_timestamped(_read(pki, "image/jpeg", signed))
+
+
+def test_wav_claim_timestamp(client, pki, wav_bytes):
+    # No format-specific embedding: the manifest is patched in place.
+    signed = _sign(client, "audio/wav", wav_bytes)
+    _assert_claim_timestamped(_read(pki, "audio/wav", signed))
+
+
+def test_resigned_asset_timestamps_the_new_claim(client, pki, png_bytes):
+    twice = _sign(client, "image/png", _sign(client, "image/png", png_bytes))
+    store = _read(pki, "image/png", twice)
+    _assert_claim_timestamped(store)
+    assert len(store["manifests"]) == 2
+    for manifest in store["manifests"].values():
+        assert manifest["signature_info"].get("time")
+
+
+def test_pdf_sidecar_claim_timestamp(client, pki, pdf_bytes):
+    sidecar = _sign(client, "application/pdf", pdf_bytes)
+    store = _read(pki, "application/pdf", pdf_bytes, manifest_data=sidecar)
+    assert _active(store)["signature_info"].get("time")
+    assert "timeStamp.validated" in _success_codes(store)
+
+
+def test_svg_claim_timestamp(client, pki):
+    # SVG carries the manifest base64-encoded in its XML.
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>'
+    signed = _sign(client, "image/svg+xml", svg)
+    _assert_claim_timestamped(_read(pki, "image/svg+xml", signed))

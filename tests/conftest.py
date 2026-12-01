@@ -1,18 +1,25 @@
-"""Fixtures: a throwaway PKI and an in-process fake of the CSC API."""
+"""Fixtures: a throwaway PKI and an in-process fake of the Provenance API's
+credential and hash-signing routes, including a fake timestamp authority."""
 
 import base64
 import datetime
+import hashlib
 import json
+import secrets
 import struct
 import zlib
 
+import cbor2
 import pytest
+from asn1crypto import algos, cms, core, tsp
+from asn1crypto import x509 as asn1_x509
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
-CSC_ENDPOINT = "https://csc.test"
+API_ENDPOINT = "https://provenance.test"
+ROUTE_PREFIX = "/v1/c2pa"
 TOKEN = "Bearer test-token"
 DOCUMENT_SIGNING_EKU = x509.ObjectIdentifier("1.3.6.1.5.5.7.3.36")
 
@@ -79,6 +86,116 @@ def _make_pki(leaf_cn: str):
     return root, leaf, leaf_key
 
 
+def _make_tsa(root, root_key):
+    """A TSA certificate (critical timeStamping EKU) issued by ``root``."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    key = ec.generate_private_key(ec.SECP256R1())
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(_name("SDK Test TSA"))
+        .issuer_name(root.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=30))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(True, False, False, False, False, False, False, False, False),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.TIME_STAMPING]), critical=True)
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(root_key.public_key()),
+            critical=False,
+        )
+        .sign(root_key, hashes.SHA256())
+    )
+    return cert, key
+
+
+class FakeTsa:
+    """Issues RFC 3161 ``TimeStampToken`` values (DER CMS ``SignedData``)."""
+
+    def __init__(self, cert, key):
+        self.cert_der = cert.public_bytes(serialization.Encoding.DER)
+        self.key = key
+
+    def token(self, message: bytes) -> bytes:
+        return self.token_for_digest(hashlib.sha256(message).digest())
+
+    def token_for_digest(self, digest: bytes) -> bytes:
+        """Token whose SHA-256 message imprint is ``digest``."""
+        tst_info = tsp.TSTInfo(
+            {
+                "version": "v1",
+                "policy": "1.2.3.4.1",
+                "message_imprint": {
+                    "hash_algorithm": {"algorithm": "sha256"},
+                    "hashed_message": digest,
+                },
+                "serial_number": int.from_bytes(secrets.token_bytes(8), "big"),
+                "gen_time": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0),
+                "nonce": int.from_bytes(secrets.token_bytes(8), "big"),
+            }
+        ).dump()
+
+        cert = asn1_x509.Certificate.load(self.cert_der)
+        signed_attrs = cms.CMSAttributes(
+            [
+                {"type": "content_type", "values": ["tst_info"]},
+                {"type": "message_digest", "values": [hashlib.sha256(tst_info).digest()]},
+                {
+                    "type": "signing_certificate_v2",
+                    "values": [{"certs": [{"cert_hash": hashlib.sha256(self.cert_der).digest()}]}],
+                },
+            ]
+        )
+        signature = self.key.sign(signed_attrs.dump(), ec.ECDSA(hashes.SHA256()))
+        signed_data = cms.SignedData(
+            {
+                "version": "v3",
+                "digest_algorithms": [{"algorithm": "sha256"}],
+                "encap_content_info": {
+                    "content_type": "tst_info",
+                    "content": core.ParsableOctetString(tst_info),
+                },
+                "certificates": [cert],
+                "signer_infos": [
+                    {
+                        "version": "v1",
+                        "sid": cms.SignerIdentifier(
+                            {
+                                "issuer_and_serial_number": {
+                                    "issuer": cert.issuer,
+                                    "serial_number": cert.serial_number,
+                                }
+                            }
+                        ),
+                        "digest_algorithm": {"algorithm": "sha256"},
+                        "signed_attrs": signed_attrs,
+                        "signature_algorithm": {"algorithm": "sha256_ecdsa"},
+                        "signature": signature,
+                    }
+                ],
+            }
+        )
+        return cms.ContentInfo({"content_type": "signed_data", "content": signed_data}).dump()
+
+
+def _cose_signature(signature_der: bytes, protected: bytes) -> bytes:
+    """The ECDSA signature in COSE (P1363) form, sized by the header's alg,
+    as the Provenance API converts it before timestamping."""
+    alg = cbor2.loads(protected).get(1)
+    size = {-7: 32, -35: 48, -36: 66}.get(alg)
+    if size is None:
+        return signature_der
+    parsed = algos.DSASignature.load(signature_der)
+    return parsed["r"].native.to_bytes(size, "big") + parsed["s"].native.to_bytes(size, "big")
+
+
 class FakeResponse:
     def __init__(self, status: int, payload: dict):
         self.status_code = status
@@ -89,28 +206,37 @@ class FakeResponse:
         return json.loads(self.content)
 
 
-class FakeCscSession:
-    """Stands in for ``requests.Session``: answers CSC v0 calls by signing
-    with local keys. ``credentials`` maps credential IDs to
-    ``(chain_der, private_key)``."""
+class FakeProvenanceApiSession:
+    """Stands in for ``requests.Session``: answers the Provenance API's
+    ``/v1/c2pa/credentials/*`` and ``signatures/signHash`` routes by signing
+    with local keys and timestamping with ``tsa``, as the Provenance API does.
+    ``credentials`` maps credential IDs to ``(chain_der, private_key)``.
+    ``timestamp_raw_signature`` makes ``signHash`` ignore
+    ``coseProtectedHeaders`` and timestamp the raw signature (an older API)."""
 
-    def __init__(self, credentials):
+    def __init__(self, credentials, tsa):
         self.credentials = credentials
+        self.tsa = tsa
         self.calls = []
+        self.timestamp_raw_signature = False
 
     def post(self, url, headers=None, data=None, timeout=None):
-        path = url[len(CSC_ENDPOINT):]
+        assert url.startswith(API_ENDPOINT + ROUTE_PREFIX), url
+        path = url[len(API_ENDPOINT + ROUTE_PREFIX):]
         body = json.loads(data)
         self.calls.append((path, body))
         if headers.get("Authorization") != TOKEN:
             return FakeResponse(401, {"error": "invalid_token"})
+
+        if path == "/credentials/list":
+            return FakeResponse(200, {"credentialIDs": list(self.credentials)})
 
         cred = self.credentials.get(body.get("credentialID"))
         if cred is None:
             return FakeResponse(400, {"error": "invalid_request", "error_description": "unknown credential"})
         chain, key = cred
 
-        if path == "/csc/v0/credentials/info":
+        if path == "/credentials/info":
             return FakeResponse(
                 200,
                 {
@@ -118,16 +244,34 @@ class FakeCscSession:
                     "key": {"algo": ["1.2.840.10045.4.3.2"]},
                 },
             )
-        if path == "/csc/v0/credentials/authorize":
+        if path == "/credentials/authorize":
             return FakeResponse(200, {"SAD": "sad-token"})
-        if path == "/csc/v0/signatures/signHash":
+        if path == "/signatures/signHash":
             sigs = [
-                base64.b64encode(
-                    key.sign(base64.b64decode(h), ec.ECDSA(utils.Prehashed(hashes.SHA256())))
-                ).decode()
+                key.sign(base64.b64decode(h), ec.ECDSA(utils.Prehashed(hashes.SHA256())))
                 for h in body["hash"]
             ]
-            return FakeResponse(200, {"signatures": sigs})
+            headers = body.get("coseProtectedHeaders")
+            if headers is None or self.timestamp_raw_signature:
+                messages = sigs
+            else:
+                assert len(headers) == len(sigs)
+                messages = []
+                for sig, h in zip(sigs, headers):
+                    protected = base64.b64decode(h)
+                    cose_sig = _cose_signature(sig, protected)
+                    messages.append(
+                        cbor2.dumps(["CounterSignature", protected, b"", cbor2.dumps(cose_sig)])
+                    )
+            return FakeResponse(
+                200,
+                {
+                    "signatures": [base64.b64encode(s).decode() for s in sigs],
+                    "timestamps": [
+                        base64.b64encode(self.tsa.token(m)).decode() for m in messages
+                    ],
+                },
+            )
         return FakeResponse(404, {"error": "not found"})
 
     def get(self, *args, **kwargs):
@@ -138,6 +282,26 @@ class FakeCscSession:
 def pki():
     claim_root, claim_leaf, claim_key = _make_pki("SDK Test Claim Signer")
     id_root, id_leaf, id_key = _make_pki("SDK Test Identity")
+    tsa_root_key = ec.generate_private_key(ec.SECP256R1())
+    tsa_root = (
+        x509.CertificateBuilder()
+        .subject_name(_name("SDK Test TSA Root"))
+        .issuer_name(_name("SDK Test TSA Root"))
+        .public_key(tsa_root_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1))
+        .not_valid_after(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(False, False, False, False, False, True, True, False, False),
+            critical=True,
+        )
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(tsa_root_key.public_key()), critical=False
+        )
+        .sign(tsa_root_key, hashes.SHA256())
+    )
+    tsa_cert, tsa_key = _make_tsa(tsa_root, tsa_root_key)
     der = lambda c: c.public_bytes(serialization.Encoding.DER)  # noqa: E731
     pem = lambda c: c.public_bytes(serialization.Encoding.PEM).decode()  # noqa: E731
     return {
@@ -146,12 +310,14 @@ def pki():
             "identity-cred": ([der(id_leaf), der(id_root)], id_key),
         },
         "anchors": pem(claim_root) + pem(id_root),
+        "tsa": FakeTsa(tsa_cert, tsa_key),
+        "tsa_anchors": pem(tsa_root),
     }
 
 
 @pytest.fixture()
 def csc(pki):
-    return FakeCscSession(pki["credentials"])
+    return FakeProvenanceApiSession(pki["credentials"], pki["tsa"])
 
 
 def _png_chunk(kind: bytes, data: bytes) -> bytes:

@@ -8,6 +8,9 @@ c2pa-python loads ``libc2pa_c`` and wraps most of it, but not:
   ``c2pa_builder_sign_data_hashed_embeddable`` (the data-hashed embeddable
   workflow used for PDF sidecar manifests).
 
+It also wraps ``c2pa.c2pa.format_embeddable``, which c2pa-python deprecates
+(c2pa-rs 0.92 drops it) and which locates a manifest inside a signed asset.
+
 This module declares those functions on c2pa-python's own library handle and
 drives them through its handle-ownership helpers, so native objects stay owned
 and freed by the c2pa-python ``Signer``/``Builder`` instances. Those helpers are
@@ -20,6 +23,7 @@ from __future__ import annotations
 import ctypes
 import io
 import logging
+import warnings
 from typing import Callable, List, Optional, Sequence
 
 import c2pa
@@ -208,3 +212,16 @@ def sign_data_hashed_embeddable(
         result, "Failed to sign data hashed embeddable manifest", check=lambda r: r < 0
     )
     return _take_bytes(out, result)
+
+
+def format_embeddable(format: str, manifest: bytes) -> Optional[bytes]:
+    """``manifest`` in the form c2pa embeds it into an asset of ``format``
+    (e.g. APP11 segments for JPEG, a ``caBX`` chunk with its CRC for PNG), or
+    ``None`` when c2pa has no such conversion for the format."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        try:
+            _, embeddable = _c2pa.format_embeddable(format, manifest)
+        except c2pa.C2paError:
+            return None
+    return embeddable

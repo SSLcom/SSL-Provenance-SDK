@@ -11,7 +11,7 @@ import json
 import c2pa
 import pytest
 
-from conftest import CSC_ENDPOINT, TOKEN
+from conftest import API_ENDPOINT, TOKEN
 from ssl_provenance_sdk import (
     TRAINED_ALGORITHMIC_MEDIA,
     AiDisclosure,
@@ -200,8 +200,7 @@ def test_manifest_appends_custom_assertions():
 def client(csc, pki):
     return (
         ProvenanceClient(trust_anchors=pki["anchors"])
-        .set_csc_endpoint(CSC_ENDPOINT)
-        .set_tsa_url(None)
+        .set_api_endpoint(API_ENDPOINT)
         .set_session(csc)
     )
 
