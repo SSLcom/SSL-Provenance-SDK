@@ -161,6 +161,147 @@ store, records the original asset as a `parentOf` ingredient, and declares a
 `c2pa.opened` action that references it (or, for an
 [AI-generated asset](#ai-generated-assets), a `c2pa.created` action naming the AI tool).
 
+### Processed assets: keeping the original's provenance
+
+Transcoding, re-encoding, resizing, trimming or cropping usually produces a file without the
+original's Content Credentials, so its provenance chain, for example an AI model provider's
+manifest, is lost. To keep it, supply the original when you sign the processed asset. The
+SDK records the original as the `parentOf` ingredient, carries its manifest store into the
+new one, and opens the new manifest with a `c2pa.opened` action that references it.
+
+Supply the original asset itself if you still have it (bytes or a binary stream, plus its
+content type):
+
+```python
+with open("generated.mov", "rb") as original:
+    signed = (
+        client.new_request()
+        .set_access_token(token)
+        .set_c2pa_certificate_id(credential_id)
+        .set_content_type("video/mp4")
+        .set_asset(transcoded_mp4)                   # the processed asset
+        .set_parent_asset(original, "video/quicktime", title="generated.mov")
+        .add_processing_action("c2pa.transcoded", "MOV to H.264 MP4")
+        .add_processing_action("c2pa.edited", "Trimmed to 30 seconds")
+        .sign()
+    )
+```
+
+Or, if only the original's manifest store was kept (an `application/c2pa` file, for example
+saved before processing), supply that:
+
+```python
+signed = (
+    client.new_request()
+    # ... token, credential, content type and processed asset as above
+    .set_parent_manifest(Path("original.c2pa").read_bytes())
+    .add_processing_action("c2pa.resized")
+    .sign()
+)
+```
+
+How the two differ:
+
+| | `set_parent_asset(data, content_type, title=None)` | `set_parent_manifest(manifest, title=None)` |
+|---|---|---|
+| You supply | The original asset, as bytes or a binary stream (any [supported type](#supported-content-types); it may differ from the processed asset's) | The original's C2PA manifest store (`application/c2pa`), as bytes or a binary stream |
+| Original's manifest store | Carried over, if it has one | Carried over |
+| Original's hash | Recorded in the ingredient (see below) | Not available |
+| Original without a manifest | Allowed: its hash is still recorded | Not applicable: a store must have an active manifest |
+| Default ingredient title | The content type | The active manifest's title, else `application/c2pa` |
+
+#### Processing actions
+
+`add_processing_action()` records how the asset was derived from the parent. Actions follow
+the `c2pa.opened` action in call order, and each one references the parent ingredient
+(`parameters.ingredients`).
+
+```python
+request.add_processing_action(
+    "c2pa.edited",
+    description="Background replaced",
+    digital_source_type="compositeWithTrainedAlgorithmicMedia",  # AI-modified content
+    software_agent={"name": "Inpainter", "version": "3.2"},      # optional
+    when="2026-12-01T10:00:00Z",                                  # optional
+)
+```
+
+| Argument | Required | Description |
+|---|---|---|
+| `action` | Yes | `c2pa.transcoded`, `c2pa.edited` (also for trimming), `c2pa.resized`, `c2pa.cropped`, `c2pa.converted`, `c2pa.repackaged`, `c2pa.orientation`, `c2pa.color_adjustments`, `c2pa.filtered`, `c2pa.watermarked` or `c2pa.edited.metadata` (`PROCESSING_ACTIONS`) |
+| `description` | No | Free text |
+| `digital_source_type` | No | An IPTC digital source type, by name or full URI (`DIGITAL_SOURCE_TYPES`), e.g. `compositeWithTrainedAlgorithmicMedia` for content modified with generative AI, or `minorHumanEdits`. Stored as the full IPTC URI |
+| `software_agent` | No | The processing tool: a name, or a mapping with `name`, optional `version` and namespaced extension keys |
+| `when` | No | An RFC 3339 string or a timezone-aware `datetime` |
+
+The values are validated when the action is added, with the same rules as an
+[AI disclosure](#ai-generated-assets), raising `InvalidProcessingActionError`. You can also
+build a `ProcessingAction` with `ProcessingAction.create(...)` and pass it, or pass a list of
+names or `ProcessingAction`s to `set_processing_actions()`. Actions are optional, but need a
+parent. Like an AI disclosure, they are signer-asserted: the SDK can't check how the asset was
+produced.
+
+#### The original's hash
+
+C2PA's ingredient assertion has no field for the hash of an ingredient's file (short of
+embedding the file). The SDK records the SHA-256 of the original asset, exactly as supplied,
+in the ingredient's `metadata` under `com.ssl.assetHash` (`ASSET_HASH_KEY`):
+
+```json
+"metadata": {"com.ssl.assetHash": {"alg": "sha256", "hash": "<base64 SHA-256>"}}
+```
+
+It is part of the signed `c2pa.ingredient` assertion, so anyone holding the original can
+check that it is the file the asset was derived from:
+
+```python
+import base64, hashlib
+expected = base64.b64encode(hashlib.sha256(original_bytes).digest()).decode()
+assert parent_ingredient["metadata"]["com.ssl.assetHash"]["hash"] == expected
+```
+
+#### Errors
+
+Every error below is raised before anything is sent to SSL.com.
+
+| Situation | Error |
+|---|---|
+| The parent is empty, or the parent asset has no or an unsupported content type | `InvalidParentIngredientError` |
+| The parent asset can't be read as its content type (corrupt, truncated, wrong type) | `InvalidParentIngredientError` |
+| The parent manifest isn't a readable manifest store, or has no active manifest | `InvalidParentIngredientError` |
+| The processed asset still carries a manifest of its own | `InvalidParentIngredientError` |
+| Processing actions without a parent | `InvalidParentIngredientError` |
+| A parent combined with `set_ai_disclosure()` (a `c2pa.created` action can't be used with a `parentOf` ingredient) | `AiDisclosureUnsupportedError` |
+| An unknown action, or an invalid description, digital source type, software agent or time | `InvalidProcessingActionError` (when the action is added) |
+
+To declare that the processing used generative AI, use `digital_source_type` on a processing
+action rather than an AI disclosure. The AI provider's own disclosure is already in the
+parent's manifest.
+
+If the processed asset still carries a manifest, the SDK doesn't guess which provenance is
+right. Sign it without a parent to extend its own manifest, or strip that manifest to record
+the supplied parent.
+
+#### Data handling
+
+The original asset or manifest is read and processed locally, like the asset itself. It is
+never sent to SSL.com: the only requests are the credential lookup and the signing of the
+claim's hash (`/v1/c2pa/signatures/signHash`).
+
+#### Notes
+
+- **Validation of the parent.** c2pa checks the parent's manifest signatures, certificates
+  and timestamps with the client's [trust anchors](#trust-anchors) and records the results
+  in the ingredient; a parent that fails those checks is recorded, not rejected. For a
+  manifest store on its own, the hard-binding check (`assertion.dataHash.mismatch` and
+  similar) is left out, because it needs the original asset, which isn't supplied.
+- **Formats.** The parent and the processed asset can each be any type c2pa can embed into
+  (see [Supported content types](#supported-content-types)); they needn't match.
+- **PDF.** A parent works with the PDF sidecar too. Because the sidecar flow excludes the
+  first `len(manifest)` bytes of the PDF from its data hash, signing fails when the manifest,
+  which now includes the parent's store and its thumbnails, is larger than the PDF.
+- Setting either parent replaces the other; passing `None` removes it.
+
 ### CAWG identity assertions
 
 A [CAWG identity assertion](https://cawg.io/identity/) (`cawg.identity`) attests to the
@@ -471,6 +612,10 @@ or logs.
 | `set_ai_disclosure(software_agent, description=None, when=None)` | No | Declares the asset as AI-generated; see [AI-generated assets](#ai-generated-assets). `None` removes it |
 | `add_custom_assertion_definition(obj_or_list)` | No | Adds definition object(s) |
 | `add_encoded_custom_assertion(value)` | No | Adds base64url-encoded JSON definition(s) |
+| `set_parent_asset(data, content_type, title=None)` | No | The original the asset was processed from (bytes or a binary stream), recorded as the `parentOf` ingredient with its SHA-256 hash; see [Processed assets](#processed-assets-keeping-the-originals-provenance). `None` removes it |
+| `set_parent_manifest(manifest, title=None)` | No | The original's preserved C2PA manifest store (bytes or a binary stream), recorded as the `parentOf` ingredient. `None` removes it |
+| `add_processing_action(action, description=None, digital_source_type=None, software_agent=None, when=None)` | No | Records how the asset was derived from its parent, e.g. `c2pa.transcoded`; see [Processing actions](#processing-actions) |
+| `set_processing_actions(actions)` | No | Replaces the processing actions (names or `ProcessingAction`s) |
 
 | Method | Description |
 |---|---|
@@ -478,7 +623,8 @@ or logs.
 | `validate()` | Runs the input checks without signing; raises the same errors as `sign()` |
 
 Read-only properties mirror each setter: `access_token`, `c2pa_certificate_id`,
-`content_type`, `cawg_certificate_id`, `cawg_roles`, `custom_assertions`, `ai_disclosure`, `asset`.
+`content_type`, `cawg_certificate_id`, `cawg_roles`, `custom_assertions`, `ai_disclosure`, `asset`,
+`parent` (bytes), `parent_content_type` (`application/c2pa` for a parent manifest), `processing_actions` (`ProcessingAction`s).
 
 ### Supported content types
 
@@ -513,8 +659,10 @@ convenient when you expose signing through a web service) and `to_dict()`, which
 | `InvalidCawgRoleError` | 400 | Roles were set without a CAWG certificate ID | Set a CAWG credential or drop the roles |
 | `InvalidCustomAssertionError` | 400 | A custom assertion is malformed (raised by the setter) | Fix the definition |
 | `InvalidAiDisclosureError` | 400 | An AI disclosure is malformed (raised by the setter) | Fix the software agent, description or timestamp |
+| `InvalidParentIngredientError` | 400 | The parent is empty, has no or an unsupported content type, can't be read, or (a manifest) has no active manifest; the processed asset carries its own manifest; or processing actions were set without a parent | Fix the parent, or sign without one |
+| `InvalidProcessingActionError` | 400 | A processing action is unknown or has an invalid description, digital source type, software agent or time (raised by the setter) | Fix the action |
 | `UnsupportedMediaTypeError` | 415 | The content type isn't supported | Check the content type |
-| `AiDisclosureUnsupportedError` | 422 | An AI disclosure was set for an asset that already has Content Credentials | Sign it without `set_ai_disclosure` |
+| `AiDisclosureUnsupportedError` | 422 | An AI disclosure was set for an asset that already has Content Credentials, or together with a parent | Sign it without `set_ai_disclosure` |
 | `TrustListDownloadError` | 502 | `download_trust_anchors` couldn't download a trust list, or it isn't a PEM bundle | Check network access and the URL; sign without trust anchors or keep the previous bundle |
 | `OAuthError` | 401 | `get_access_token`, `refresh_access_token` or `request_access_token` couldn't get a token (wrong credentials or client ID, expired refresh token, endpoint unreachable) | Check the credentials and token URL; log in again if the refresh token expired |
 | `NoCredentialError` | 500 | The credential's certificate chain couldn't be fetched (invalid or expired token, wrong credential ID or endpoint) | Refresh the token; check the ID and endpoint |
