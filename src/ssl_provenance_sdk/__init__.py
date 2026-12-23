@@ -23,12 +23,21 @@ from .errors import (
     InvalidAiDisclosureError,
     InvalidCawgRoleError,
     InvalidCustomAssertionError,
+    InvalidParentIngredientError,
+    InvalidProcessingActionError,
     MissingCredentialIdError,
     NoCredentialError,
     OAuthError,
     ProvenanceError,
     TrustListDownloadError,
     UnsupportedMediaTypeError,
+)
+from .manifest import ASSET_HASH_KEY
+from .processing import (
+    COMPOSITE_WITH_TRAINED_ALGORITHMIC_MEDIA,
+    DIGITAL_SOURCE_TYPES,
+    PROCESSING_ACTIONS,
+    ProcessingAction,
 )
 from .media import SUPPORTED_MIME_TYPES
 from .oauth import (
@@ -68,6 +77,13 @@ __all__ = [
     "InvalidCawgRoleError",
     "InvalidCustomAssertionError",
     "InvalidAiDisclosureError",
+    "InvalidParentIngredientError",
+    "InvalidProcessingActionError",
+    "PROCESSING_ACTIONS",
+    "ProcessingAction",
+    "DIGITAL_SOURCE_TYPES",
+    "COMPOSITE_WITH_TRAINED_ALGORITHMIC_MEDIA",
+    "ASSET_HASH_KEY",
     "AiDisclosureUnsupportedError",
     "UnsupportedMediaTypeError",
     "CawgUnsupportedError",

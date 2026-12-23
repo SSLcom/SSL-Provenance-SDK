@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
 from typing import TYPE_CHECKING, Optional, Sequence
@@ -21,8 +22,8 @@ OPENED_INGREDIENT_ID = "original-asset"
 #:
 #: Instead of declaring a ``c2pa.created`` action, the incoming asset is captured
 #: as a ``parentOf`` ingredient (added via ``Builder.add_ingredient_from_stream``,
-#: which records the original asset's hash in the ingredient assertion) and a
-#: ``c2pa.opened`` action references that ingredient.
+#: which records its title, format, instance ID, a thumbnail and any manifest
+#: store it carries) and a ``c2pa.opened`` action references that ingredient.
 #:
 #: ``parameters.ingredientIds`` is a temporary linking field: c2pa matches each id
 #: against the ingredient's ``label`` and rewrites it to the ingredient
@@ -89,20 +90,56 @@ def ai_generated_manifest(ai: "AiDisclosure") -> dict:
     }
 
 
-def parent_ingredient_json(title: str, format: str) -> dict:
-    """JSON definition for the parent ingredient captured from a manifest-less
-    asset. The asset bytes (and thus the ingredient's data hash) are supplied
-    separately to ``Builder.add_ingredient_from_stream``.
+#: Key, in the parent ingredient's assertion ``metadata``, of the original
+#: asset's hash: ``{"alg": "sha256", "hash": "<base64 SHA-256 of the file>"}``.
+#: C2PA ingredient v3 has no field for the hash of an ingredient's bytes short
+#: of embedding them, so it is recorded as a namespaced metadata entry, covered
+#: by the claim signature like the rest of the ingredient assertion.
+ASSET_HASH_KEY = "com.ssl.assetHash"
 
-    ``label`` links the ingredient to the ``c2pa.opened`` action's
-    ``ingredientIds``.
+
+def derived_manifest(processing_actions: Sequence[dict]) -> dict:
+    """Manifest definition for an asset produced by processing a supplied
+    parent (transcoding, re-encoding, resizing, trimming, cropping...).
+
+    Like :data:`MANIFEST_JSON`, the first action is ``c2pa.opened`` on the
+    ``parentOf`` ingredient (the original asset, or its preserved manifest),
+    so the original's manifest store, e.g. an AI model provider's manifest,
+    stays in the provenance chain. ``processing_actions`` (C2PA action maps,
+    see :meth:`~ssl_provenance_sdk.processing.ProcessingAction.to_action`)
+    follow it, in order.
     """
-    return {
+    definition = copy.deepcopy(MANIFEST_JSON)
+    actions = definition["assertions"][0]["data"]["actions"]
+    actions.extend(copy.deepcopy(list(processing_actions)))
+    return definition
+
+
+def parent_ingredient_json(
+    title: str, format: str, asset_sha256: Optional[bytes] = None
+) -> dict:
+    """JSON definition for the parent ingredient. The asset bytes are supplied
+    separately to ``Builder.add_ingredient_from_stream``, which carries over
+    any manifest store they hold.
+
+    ``label`` links the ingredient to the actions' ``ingredientIds``.
+    ``asset_sha256``, the SHA-256 digest of the original file, is recorded
+    under :data:`ASSET_HASH_KEY` in the ingredient's ``metadata``.
+    """
+    ingredient = {
         "title": title,
         "format": format,
         "relationship": "parentOf",
         "label": OPENED_INGREDIENT_ID,
     }
+    if asset_sha256 is not None:
+        ingredient["metadata"] = {
+            ASSET_HASH_KEY: {
+                "alg": "sha256",
+                "hash": base64.b64encode(asset_sha256).decode("ascii"),
+            }
+        }
+    return ingredient
 
 
 def manifest_definition(base: dict, custom_assertions: Sequence[dict]) -> dict:

@@ -75,12 +75,35 @@ class CawgUnsupportedError(ProvenanceError):
 
 class AiDisclosureUnsupportedError(ProvenanceError):
     """An AI disclosure was requested for an asset that already carries
-    Content Credentials (HTTP 422)."""
+    Content Credentials, or together with a parent ingredient (HTTP 422)."""
 
     status_code = 422
 
     def __init__(self, reason: str) -> None:
         super().__init__(f"AI disclosure not supported: {reason}")
+
+
+class InvalidParentIngredientError(ProvenanceError):
+    """The parent ingredient (the original asset or its preserved C2PA
+    manifest) can't be used: it is empty, has no or an unsupported content
+    type, can't be read, holds no manifest where one is required, or the
+    asset being signed already carries its own manifest; or processing
+    actions were set without a parent (HTTP 400)."""
+
+    status_code = 400
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Invalid parent ingredient: {reason}")
+
+
+class InvalidProcessingActionError(ProvenanceError):
+    """A processing action (how a derived asset was produced from its parent)
+    is malformed (HTTP 400). Raised by the setter."""
+
+    status_code = 400
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(f"Invalid processing action: {reason}")
 
 
 class SslProvenanceApiError(ProvenanceError):
